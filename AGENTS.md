@@ -15,5 +15,5 @@ This is a single-context repo using root `GLOSSARY.md` and `docs/adr/`. See `doc
 ### Project references
 
 - Build and test: see `README.md` → 构建与验证.
-- Behavior tree nodes, ports or blackboard: see `docs/behavior-tree-blackboard.md`.
-- Navigation, tunnel traversal or acceptance: see `docs/nav2_waypoints.md` and `docs/specs/bbt-implementation-validation.md`.
+- Decision logic: see `docs/decision-logic.md`, the master design document; four adapted 27BT-UC baseline docs (wire protocol/A, coordinates, B navigation executor, D-side calling boundaries) defer to it.
+- Executor, bridge, interface, navigation and safety designs are awaiting redesign. Existing implementation and historical Git documents are not approved design requirements; use the user's current instructions.
