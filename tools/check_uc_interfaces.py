@@ -6,6 +6,8 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
+EXECUTOR_MESSAGES = {'AimCommand.msg', 'AimReceipt.msg', 'NavigationStatus.msg',
+                     'RefereeIntent.msg', 'RefereeResult.msg'}
 
 
 def fields(path):
@@ -19,6 +21,8 @@ def check(reference):
     upstream = reference / 'src/rm2027_interfaces/msg'
     messages = []
     for path in sorted(local.glob('*.msg')):
+        if path.name in EXECUTOR_MESSAGES:
+            continue
         other = upstream / path.name
         if not other.exists() or fields(path) != fields(other):
             errors.append(f'message differs: {path.name}')
@@ -31,16 +35,24 @@ def check(reference):
     for mode in ['sim', 'real']:
         for key in shared:
             other = 'aim_cmd' if key == 'attack_cmd' else key
+            if key not in bbt['topics'][mode] or other not in uc['topics'][mode]:
+                continue
             if bbt['topics'][mode][key] != uc['topics'][mode][other]:
                 errors.append(f'topic differs: {mode}.{key}')
-    for bbt_point in bbt['points']:
-        uc_point = next((p for p in uc['points'] if p['id'] == bbt_point['id']), None)
-        if uc_point is None or any(bbt_point[k] != uc_point[k] for k in ['x', 'y', 'region']):
-            errors.append(f'canonical point differs: {bbt_point["id"]}')
-    if bbt['tunnels'] != uc['tunnels']:
+    compared_points = 'points' in uc
+    if compared_points:
+        for bbt_point in bbt['points']:
+            uc_point = next((p for p in uc['points'] if p['id'] == bbt_point['id']), None)
+            if uc_point is None or any(bbt_point[k] != uc_point[k] for k in ['x', 'y', 'region']):
+                errors.append(f'canonical point differs: {bbt_point["id"]}')
+    compared_tunnels = 'tunnels' in uc
+    if compared_tunnels and bbt['tunnels'] != uc['tunnels']:
         errors.append('canonical tunnel geometry differs')
     return dict(passed=not errors, reference=str(reference.resolve()),
-                messages=messages, shared_topic_fields=shared,
+                messages=messages, executor_extension_messages=sorted(EXECUTOR_MESSAGES),
+                shared_topic_fields=shared,
+                canonical_points_compared=compared_points,
+                canonical_tunnels_compared=compared_tunnels,
                 optional_bbt_inputs=['/referee/operator_cmd', '/sentry/operator_point'],
                 purchase_execution='/referee/sentry_command', errors=errors)
 

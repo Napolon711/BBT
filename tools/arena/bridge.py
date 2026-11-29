@@ -227,7 +227,10 @@ def replay_decision(trace,team,goal,attack=(0,0,0,0)):
     """
     obs=[0.]*14;obs[10]=1.;obs[13]=trace.get('current_region',-1)
     kind,tid,fire,free=attack
-    return dict(seq=trace['seq'],source=0,rl_reason=f'BBT 保底 · 阶段 {trace.get("phase",0)}',
+    reason=f'BBT 保底 · 阶段 {trace.get("phase",0)}'
+    # rl_reason is the established Arena replay/HUD key. Keep emitting it with
+    # the same display-only value while also exposing the unambiguous new key.
+    return dict(seq=trace['seq'],source=0,rl_reason=reason,decision_reason=reason,
         safe=dict(point=trace.get('target_point',-1),tunnel=trace.get('tunnel',-1),
             type=kind,id=tid,fire=bool(fire),free=bool(free),buy_ammo=False,buy_hp=False),
         obs=obs,team=team,test_policy=False,target_xy=list(goal) if goal else None,bbt_trace=copy.deepcopy(trace))

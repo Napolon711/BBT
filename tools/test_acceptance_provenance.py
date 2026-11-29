@@ -26,6 +26,9 @@ class ReceiptTests(unittest.TestCase):
         self.install = self.root/'install'
         for name in ('rm2027_interfaces/include/interface.h',
                      'bbt_decide/lib/bbt_decide/bbt_decide_node',
+                     'bbt_decide/lib/bbt_decide/navigation_executor_node',
+                     'bbt_decide/lib/bbt_decide/referee_executor_node',
+                     'bbt_decide/lib/bbt_decide/aim_executor_node',
                      'ros2_libxr/lib/ros2_libxr/ros2_libxr_node'):
             path = self.install/name
             path.parent.mkdir(parents=True, exist_ok=True)

@@ -1,10 +1,10 @@
-// BBT 决策节点：定时器驱动行为树（trees/main.xml），本身不做决策。
+// BBT decision node: runs the rule tree and submits stable point IDs to B.
 //
 // 数据通路（唯一通路，仿真与实车共用）：
 //   订阅（进）：/odom /nav_status /gimbal_fold_state /referee/summary
 //               /referee/operator_cmd（操作手指令：只消费"指点"，买类忽略）
-//   发布（出）：/goal_pose /nav_cancel /cmd_vel /move_mode /cmd_spin /gimbal_fold_cmd
-//               /sentry/buy_ammo /sentry/buy_hp /sentry/buy_revive（自动购买下单）
+//   发布（出）：/navigation_executor/navigate（目标意图）
+//               /referee/intent（购买意图）/aim_executor/intent（攻击意图）
 //               /sentry/iface_status（1 Hz 数据流看板）
 // Arena 仿真由 tools/run_arena.py 经 PTY/ros2_libxr 发布同一套消息——
 // 换掉桥，接上实车电控/导航/裁判，决策层一行不用改。
@@ -117,8 +117,21 @@ public:
     rc.fold_cmd_topic = tm.fold_cmd;
     rc.fold_state_topic = tm.fold_state;
     rc.referee_topic = tm.referee;
-    rc.op_cmd_topic = tm.op_cmd;
-    rc.op_cmd_xy_topic = tm.op_cmd_xy;
+    rc.navigation_target_action = declare_parameter<std::string>(
+        "navigation_target_action", "/navigation_executor/navigate");
+    rc.navigation_status_topic = declare_parameter<std::string>(
+        "navigation_status_topic", "/navigation_executor/status");
+    rc.referee_intent_topic = declare_parameter<std::string>(
+        "referee_intent_topic", "/referee/intent");
+    rc.referee_result_topic = declare_parameter<std::string>(
+        "referee_result_topic", "/referee/result");
+    rc.aim_intent_topic = declare_parameter<std::string>(
+        "aim_intent_topic", "/aim_executor/intent");
+    rc.aim_receipt_topic = declare_parameter<std::string>(
+        "aim_receipt_topic", "/aim_executor/result");
+    // Operator takeover belongs to the independent navigation executor.
+    rc.op_cmd_topic.clear();
+    rc.op_cmd_xy_topic.clear();
     rc.buy_ammo_topic = tm.buy_ammo;
     rc.buy_hp_topic = tm.buy_hp;
     rc.buy_revive_topic = tm.buy_revive;
@@ -211,32 +224,30 @@ private:
     {
       timer_->cancel();  // 树挂了就停 tick，别每 50 ms 刷同一条错误
       tree_.haltTree();
-      ports_->nav_cancel();
-      ports_->base_stop();
-      ports_->base_spin(0.0);
+      ports_->submit_navigation_target(Decision{});
       ports_->attack_cmd(0, 0, 0, 0);
       RCLCPP_ERROR(get_logger(), "tree stopped: %s", e.what());
       return;
     }
     const auto plan = blackboard_->get<PlanState>("plan");
-    const auto execution = blackboard_->get<ExecState>("execution");
+    const auto sensed = blackboard_->get<Sense>("sense");
     const auto target = blackboard_->get<Decision>("target");
-    publish_decision_trace(plan, execution, target);
-    const int acting =
-        execution.tunnel.active() ? execution.tunnel.after_point : target.target_point;
-    const int active_tunnel = execution.tunnel.active() ? execution.tunnel.tunnel : -1;
+    publish_decision_trace(plan, sensed, target);
+    const auto nav = ports_->navigation_feedback();
+    const int acting = target.target_point;
+    const int active_tunnel = nav.valid ? nav.tunnel_id : -1;
     if (acting != last_acting_ || target.generation != last_generation_ ||
         active_tunnel != last_tunnel_)
     {
       const double now = ports_->now_s();
       const PointDef* p = target.target_valid ? &target.target : nullptr;
-      if (execution.tunnel.active() && execution.tunnel.tunnel >= 0 &&
-          static_cast<size_t>(execution.tunnel.tunnel) < cfg_->tunnels.size())
+      if (active_tunnel >= 0 && static_cast<size_t>(active_tunnel) < cfg_->tunnels.size())
       {
+        const auto& tunnel = cfg_->tunnels[active_tunnel];
+        const int side = tunnel.align_region[0] == plan.current_region ? 0 : 1;
         RCLCPP_INFO(get_logger(), "[%.1fs] 过洞中：%s → 对正点(%.2f, %.2f) → 之后去点 %d",
-                    now, cfg_->tunnels[execution.tunnel.tunnel].name.c_str(),
-                    execution.tunnel.entry.x, execution.tunnel.entry.y,
-                    execution.tunnel.after_point);
+                    now, tunnel.name.c_str(), tunnel.align[side].x, tunnel.align[side].y,
+                    target.target_point);
       }
       else if (p != nullptr)
       {
@@ -254,10 +265,10 @@ private:
   }
 
   // 仿真回放消费实际行为树/执行器状态，证明轨迹由本节点驱动。
-  void publish_decision_trace(const PlanState& plan, const ExecState& execution,
+  void publish_decision_trace(const PlanState& plan, const Sense& sensed,
                               const Decision& target)
   {
-    const auto& tunnel = execution.tunnel;
+    const auto navigation = ports_->navigation_feedback();
     char buf[640];
     std::snprintf(buf, sizeof(buf),
         "{\"seq\":%llu,\"time_s\":%.6f,\"source\":\"fallback\",\"own_team\":\"%s\","
@@ -266,12 +277,14 @@ private:
         "\"target_generation\":%llu,\"crossing_started\":%s,"
         "\"center_reached\":%s,\"exit_reached\":%s",
         static_cast<unsigned long long>(++trace_seq_), ports_->now_s(), own_team_.c_str(),
-        plan.current_region, tunnel.active() ? tunnel.tunnel : -1,
-        execution.applied_goal, target.target_point,
-        execution.match_on ? "true" : "false", target.operator_target ? "true" : "false",
+        plan.current_region, navigation.valid ? navigation.tunnel_id : -1,
+        navigation.valid ? navigation.target_point : -1, target.target_point,
+        sensed.match_running ? "true" : "false",
+        navigation.operator_target ? "true" : "false",
         static_cast<unsigned long long>(target.generation),
-        tunnel.crossing_started ? "true" : "false", tunnel.center_reached ? "true" : "false",
-        tunnel.exit_reached ? "true" : "false");
+        navigation.crossing_started ? "true" : "false",
+        navigation.center_reached ? "true" : "false",
+        navigation.exit_reached ? "true" : "false");
     std_msgs::msg::String msg;
     msg.data = buf;
     if (target.target_valid)
@@ -280,13 +293,16 @@ private:
                     target.target.pos.x, target.target.pos.y);
       msg.data += buf;
     }
-    if (tunnel.active() && tunnel.tunnel >= 0 &&
-        static_cast<size_t>(tunnel.tunnel) < cfg_->tunnels.size())
+    if (navigation.valid && navigation.tunnel_id >= 0 &&
+        static_cast<size_t>(navigation.tunnel_id) < cfg_->tunnels.size())
     {
-      const auto& center = cfg_->tunnels[tunnel.tunnel].center;
+      const auto& tunnel = cfg_->tunnels[navigation.tunnel_id];
+      const int side = tunnel.align_region[0] == plan.current_region ? 0 : 1;
+      const auto& center = tunnel.center;
       std::snprintf(buf, sizeof(buf),
           ",\"entry\":[%.6f,%.6f],\"center\":[%.6f,%.6f],\"exit\":[%.6f,%.6f]",
-          tunnel.entry.x, tunnel.entry.y, center.x, center.y, tunnel.exit.x, tunnel.exit.y);
+          tunnel.align[side].x, tunnel.align[side].y, center.x, center.y,
+          tunnel.align[1 - side].x, tunnel.align[1 - side].y);
       msg.data += buf;
     }
     msg.data += "}";

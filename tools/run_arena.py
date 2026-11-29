@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 import yaml
+from bbt_processes import failed_process, read_process_logs, start_bbt, stop_bbt
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -100,8 +101,9 @@ def main():
     node.create_subscription(SentryCommand, '/referee/sentry_command', purchase_cb, 10)
     node.create_subscription(Int32, topic('fold_state','/gimbal_fold_state'), fold_cb, 10)
     node.create_subscription(UInt8, topic('fold_cmd','/gimbal_fold_cmd'), command_cb, 10)
-    serial = match = decision = recorder = None
-    log = (out/'decision.log').open('w')
+    serial = match = recorder = None
+    processes = {}
+    process_log_dir = out/'process_logs'
     result = {}
     try:
         serial = ArenaSerial(args.team, str(out/'serial.log'))
@@ -127,12 +129,13 @@ def main():
                  'teams': {args.team:{'name':'BBT fallback','version':'BBT','mode':'team'},
                            fmap.enemy_team:{'name':'Arena idle','version':'idle','mode':'team'}},
                  'acceptance':args.acceptance}, {k:frame[k] for k in STATIC_FRAME_KEYS if k in frame}, hz=5, step_s=DT)
-        decision = subprocess.Popen([str(ROOT/'install/bbt_decide/lib/bbt_decide/bbt_decide_node'),
-            '--ros-args','-p',f'config_file:={config_path}','-p','data_source:=sim',
-            '-p',"referee_protocol:='2027'",'-p',f'own_team:={args.team}','-p',f'tree_file:={ROOT}/src/bbt_decide/trees/main.xml'], stdout=log, stderr=log)
+        processes = start_bbt(config_path, args.team, 'sim', process_log_dir,
+            tree_file=ROOT/'src/bbt_decide/trees/main.xml', env=os.environ)
         started = time.monotonic(); next_source=0.; held={args.team:{},fmap.enemy_team:{}}
         while frame['time'] < args.seconds and match.status != 'finished':
-            if decision.poll() is not None: raise RuntimeError('BBT exited; see decision.log')
+            failed = failed_process(processes)
+            if failed is not None:
+                raise RuntimeError(f'BBT {failed[0]} exited with {failed[1]}\n' + read_process_logs(processes))
             rclpy.spin_once(node, timeout_sec=0)
             serial.pump()
             if match.tick % 2 == 0:
@@ -192,14 +195,11 @@ def main():
             raise RuntimeError('Arena smoke checks failed; inspect result.json')
         print(json.dumps({k:v for k,v in result.items() if k!='events'},indent=2))
     finally:
-        if decision and decision.poll() is None:
-            decision.terminate()
-            try:decision.wait(timeout=3)
-            except subprocess.TimeoutExpired:decision.kill();decision.wait()
+        stop_bbt(processes)
         if recorder:recorder.close()
         if match:match.close()
         if serial:serial.close()
-        log.close();stream.close();node.destroy_node();rclpy.shutdown()
+        stream.close();node.destroy_node();rclpy.shutdown()
 
 if __name__=='__main__':
     main()

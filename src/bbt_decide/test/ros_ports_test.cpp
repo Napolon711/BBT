@@ -28,10 +28,17 @@ void check_team(int own_faction)
   auto hppub=node->create_publisher<rm2027_interfaces::msg::RobotHP>(cfg.robot_hp_topic,10);
   auto eventpub=node->create_publisher<rm2027_interfaces::msg::FieldEvent>(cfg.field_event_topic,10);
   auto infopub=node->create_publisher<rm2027_interfaces::msg::SentryInfo>(cfg.sentry_info_topic,10);
-  std::vector<rm2027_interfaces::msg::SentryCommand> commands;
+  std::vector<rm2027_interfaces::msg::RefereeIntent> referee_intents;
+  std::vector<rm2027_interfaces::msg::AimCommand> aim_intents;
   std::vector<int> modes;
-  auto sub=node->create_subscription<rm2027_interfaces::msg::SentryCommand>(cfg.purchase_topic,10,
-      [&](rm2027_interfaces::msg::SentryCommand::SharedPtr m){commands.push_back(*m);});
+  auto sub=node->create_subscription<rm2027_interfaces::msg::RefereeIntent>(cfg.referee_intent_topic,10,
+      [&](rm2027_interfaces::msg::RefereeIntent::SharedPtr m){referee_intents.push_back(*m);});
+  auto aim_sub=node->create_subscription<rm2027_interfaces::msg::AimCommand>(cfg.aim_intent_topic,10,
+      [&](rm2027_interfaces::msg::AimCommand::SharedPtr m){aim_intents.push_back(*m);});
+  auto referee_result_pub=node->create_publisher<rm2027_interfaces::msg::RefereeResult>(
+      cfg.referee_result_topic,10);
+  auto aim_receipt_pub=node->create_publisher<rm2027_interfaces::msg::AimReceipt>(
+      cfg.aim_receipt_topic,10);
   auto modesub=node->create_subscription<std_msgs::msg::Int32>(cfg.chassis_mode_topic,10,
       [&](std_msgs::msg::Int32::SharedPtr m){modes.push_back(m->data);});
   const auto pump=[&](){
@@ -103,9 +110,9 @@ void check_team(int own_faction)
   info.out_of_combat = true;
   refresh();deliver(hppub,hp);deliver(eventpub,event);
   // No RobotStatus message has been delivered: it must not gate purchases.
-  ports.buy_ammo(100);pump();CHECK(!commands.empty());
-  CHECK(commands.back().remote_allowance_times==4 && commands.back().remote_hp_times==2);
-  CHECK(commands.back().exchange_allowance_total==info.exchanged_projectile_allowance); // Remote request must not also buy locally.
+  ports.buy_ammo(100);pump();CHECK(!referee_intents.empty());
+  CHECK(referee_intents.back().operation==rm2027_interfaces::msg::RefereeIntent::AMMO);
+  CHECK(referee_intents.back().amount==100 && referee_intents.back().request_id!=0);
   for(int robot_id:{red?107:7,0,red?7:107})
   {
     status.robot_id=robot_id;deliver(statuspub,status);
@@ -114,20 +121,20 @@ void check_team(int own_faction)
     CHECK(ports.referee().our_outpost_ctrl==(red?0:2));
     CHECK(ports.referee().enemy_outpost_ctrl==(red?2:0));
   }
-  auto count=commands.size();ports.buy_ammo(100);ports.buy_hp(1);pump();
-  for(size_t i=count;i<commands.size();++i) CHECK(commands[i].remote_allowance_times==4 && commands[i].remote_hp_times==2);
-  ports.offset+=13;refresh();ports.service_purchase();count=commands.size();
-  ports.buy_ammo(100);pump();CHECK(commands.size()==count); // Unacknowledged request stays latched.
-  info.remote_allowance_exchange_times=4;deliver(infopub,info);ports.service_purchase();
-  ports.buy_hp(1);pump();CHECK(commands.size()==count); // Delivery delay after acknowledgment.
-  ports.offset+=6.1;refresh();ports.buy_hp(1);pump();
+  auto count=referee_intents.size();ports.buy_ammo(100);ports.buy_hp(1);pump();
+  CHECK(referee_intents.size()==count+2);
+  CHECK(referee_intents[count].request_id!=referee_intents[count+1].request_id);
+  CHECK(referee_intents[count+1].operation==rm2027_interfaces::msg::RefereeIntent::HP);
+  ports.offset+=13;refresh();
   CHECK(ports.referee().robot_id==0); // Stale identity remains diagnostic only.
-  CHECK(commands.back().remote_allowance_times==4 && commands.back().remote_hp_times==3);
-  info.remote_hp_exchange_times=3;deliver(infopub,info);ports.service_purchase();
-  ports.offset+=6.1;ref.data[1]=0;ref.data[4]=0;info.can_free_respawn=true;refresh();
-  ports.buy_revive();pump();CHECK(commands.back().confirm_respawn && !commands.back().confirm_buy_respawn);
-  ref.data[1]=400;deliver(refpub,ref);ports.service_purchase();pump();
-  CHECK(!commands.back().confirm_respawn && !commands.back().confirm_buy_respawn);
+  ref.data[1]=0;ref.data[4]=0;info.can_free_respawn=true;refresh();
+  ports.buy_revive();pump();
+  CHECK(referee_intents.back().operation==rm2027_interfaces::msg::RefereeIntent::REVIVE);
+  rm2027_interfaces::msg::RefereeResult referee_result;
+  referee_result.request_id=referee_intents.back().request_id;
+  referee_result.status=rm2027_interfaces::msg::RefereeResult::ACCEPTED;
+  deliver(referee_result_pub,referee_result);
+  CHECK(ports.referee_results().size()==1 && ports.referee_results().back().request_id==referee_result.request_id);
   auto intpub=node->create_publisher<std_msgs::msg::Int32MultiArray>(cfg.op_cmd_topic,10);
   auto xypub=node->create_publisher<std_msgs::msg::Float64MultiArray>(cfg.op_cmd_xy_topic,10);
   std_msgs::msg::Int32MultiArray integer;integer.data={4,10,1000};deliver(intpub,integer);
@@ -150,10 +157,25 @@ void check_team(int own_faction)
   CHECK(manual_buy.type == 1 && manual_buy.seq > b.seq);
   CHECK(c.type == 4 && c.x == 999 && c.seq > manual_buy.seq);
   CHECK(ports.op_cmd().seq == 0);
+  ports.attack_cmd(2,1,1,0);pump();CHECK(!aim_intents.empty());
+  CHECK(aim_intents.back().target_type==2 && aim_intents.back().target_id==1 &&
+        aim_intents.back().fire && !aim_intents.back().free_fire && aim_intents.back().request_id!=0);
+  count=aim_intents.size();ports.attack_cmd(2,1,1,0);pump();
+  CHECK(!aim_intents.empty() && aim_intents.back().request_id==aim_intents.front().request_id);
+  CHECK(aim_intents.size()>=count); // Unacknowledged repeats keep the same request ID.
+  rm2027_interfaces::msg::AimReceipt initial_receipt;
+  initial_receipt.request_id=aim_intents.back().request_id;deliver(aim_receipt_pub,initial_receipt);
+  count=aim_intents.size();ports.attack_cmd(2,1,1,0);pump();CHECK(aim_intents.size()==count);
+  ports.attack_cmd(0,0,1,1);pump();CHECK(aim_intents.size()==count+1 &&
+
+      aim_intents.back().request_id!=aim_intents[count-1].request_id);
+  rm2027_interfaces::msg::AimReceipt receipt;
+  receipt.request_id=aim_intents.back().request_id;deliver(aim_receipt_pub,receipt);
+  CHECK(ports.aim_receipt().has_value() && ports.aim_receipt()->request_id==receipt.request_id);
   ports.enable_data_source_guard();
   auto sourcepub=node->create_publisher<std_msgs::msg::String>(cfg.data_source_topic,10);
   std_msgs::msg::String source;source.data="sim";deliver(sourcepub,source);refresh();
-  CHECK(ports.referee().game_progress==0);count=commands.size();ports.buy_ammo(100);pump();CHECK(commands.size()==count);
+  CHECK(ports.referee().game_progress==0);count=referee_intents.size();ports.buy_ammo(100);pump();CHECK(referee_intents.size()==count);
 }
 void check_nav2_route()
 {

@@ -1,0 +1,8 @@
+# Decision -> B NavigationExecutor. Decisions submit stable point IDs; B owns
+# coordinate lookup, region routing, tunnel traversal, folding, and navigation.
+int32 target_point_id
+int32[] route_point_ids
+---
+---
+# 0 idle / 1 ordinary navigation / 2 tunnel traversal / 3 operator override.
+uint8 phase

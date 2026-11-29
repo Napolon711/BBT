@@ -24,16 +24,53 @@ RosPorts::RosPorts(rclcpp::Node* node, const RosPortsConfig& cfg) : node_(node),
     throw std::invalid_argument("own_faction must be explicitly set to 1 (red) or 2 (blue)");
   goal_pub_ = node_->create_publisher<geometry_msgs::msg::PoseStamped>(cfg_.nav_goal_topic, 10);
   through_client_ = rclcpp_action::create_client<ThroughPoses>(node_, cfg_.nav_through_poses_action);
+  if (cfg_.navigation_target_client)
+    navigation_target_client_ = rclcpp_action::create_client<NavigationTarget>(
+        node_, cfg_.navigation_target_action);
   cancel_pub_ = node_->create_publisher<std_msgs::msg::Empty>(cfg_.nav_cancel_topic, 10);
   vel_pub_ = node_->create_publisher<geometry_msgs::msg::Twist>(cfg_.cmd_vel_topic, 10);
   mode_pub_ = node_->create_publisher<std_msgs::msg::Int32>(cfg_.chassis_mode_topic, 10);
   spin_pub_ = node_->create_publisher<std_msgs::msg::Float32>(cfg_.spin_topic, 10);
   fold_pub_ = node_->create_publisher<std_msgs::msg::UInt8>(cfg_.fold_cmd_topic, 10);
-  buy_ammo_pub_ = node_->create_publisher<std_msgs::msg::Int32>(cfg_.buy_ammo_topic, 10);
-  buy_hp_pub_ = node_->create_publisher<std_msgs::msg::Int32>(cfg_.buy_hp_topic, 10);
-  buy_revive_pub_ = node_->create_publisher<std_msgs::msg::Int32>(cfg_.buy_revive_topic, 10);
-  attack_pub_ =
-      node_->create_publisher<std_msgs::msg::Int32MultiArray>(cfg_.attack_cmd_topic, 10);
+  if (cfg_.referee_2027)
+  {
+    // The decision process emits intents only. A is the sole publisher of
+    // SentryCommand and owns validation, retry and purchase acknowledgement.
+    referee_intent_pub_ =
+        node_->create_publisher<rm2027_interfaces::msg::RefereeIntent>(cfg_.referee_intent_topic, 10);
+    referee_result_sub_ = node_->create_subscription<rm2027_interfaces::msg::RefereeResult>(
+        cfg_.referee_result_topic, 10,
+        [this](const rm2027_interfaces::msg::RefereeResult::SharedPtr msg) {
+          std::lock_guard<std::mutex> lock(mtx_);
+          referee_results_.push_back(*msg);
+          if (referee_results_.size() > 64) referee_results_.erase(referee_results_.begin());
+          note_frame_locked("referee_result");
+        });
+  }
+  else
+  {
+    // Legacy protocol has no A executor. Keep its original minimal topics.
+    buy_ammo_pub_ = node_->create_publisher<std_msgs::msg::Int32>(cfg_.buy_ammo_topic, 10);
+    buy_hp_pub_ = node_->create_publisher<std_msgs::msg::Int32>(cfg_.buy_hp_topic, 10);
+    buy_revive_pub_ = node_->create_publisher<std_msgs::msg::Int32>(cfg_.buy_revive_topic, 10);
+  }
+  // C is the one writer of /sentry/attack_cmd in both protocols; its legacy
+  // message payload is intentionally unchanged for the chassis/aim bridge.
+  aim_intent_pub_ = node_->create_publisher<rm2027_interfaces::msg::AimCommand>(
+      cfg_.aim_intent_topic, 10);
+  aim_receipt_sub_ = node_->create_subscription<rm2027_interfaces::msg::AimReceipt>(
+      cfg_.aim_receipt_topic, 10,
+      [this](const rm2027_interfaces::msg::AimReceipt::SharedPtr msg) {
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (!has_aim_command_ || msg->request_id == last_aim_command_.request_id)
+          aim_receipt_ = *msg;
+        note_frame_locked("aim_receipt");
+      });
+  const auto id_seed = static_cast<uint64_t>(std::chrono::system_clock::now()
+      .time_since_epoch().count());
+  next_referee_request_id_ = id_seed == 0 ? 1 : id_seed;
+  next_aim_request_id_ = id_seed == UINT64_MAX ? 1 : id_seed + 1;
+
 
   // ---- 订阅：全部状态类话题，回调在锁内写缓存 ----
   nav_status_sub_ = node_->create_subscription<std_msgs::msg::Int32>(
@@ -50,6 +87,31 @@ RosPorts::RosPorts(rclcpp::Node* node, const RosPortsConfig& cfg) : node_(node),
         // ordinary target; it cannot acknowledge a tunnel Action or a canceled task.
         if (topic_goal_active_) nav_state_ = static_cast<GoalState>(m->data);
       });
+
+  if (cfg_.navigation_target_client)
+  {
+    navigation_status_sub_ = node_->create_subscription<rm2027_interfaces::msg::NavigationStatus>(
+        cfg_.navigation_status_topic, 10,
+        [this](const rm2027_interfaces::msg::NavigationStatus::SharedPtr msg) {
+          std::lock_guard<std::mutex> lock(mtx_);
+          navigation_feedback_.valid = true;
+          navigation_feedback_.phase = msg->phase;
+          navigation_feedback_.state = msg->nav_state <= kGoalFailure
+              ? static_cast<GoalState>(msg->nav_state) : kGoalIdle;
+          navigation_feedback_.target_point = msg->target_point_id;
+          navigation_feedback_.generation = msg->generation;
+          navigation_feedback_.operator_target = msg->operator_target;
+          navigation_feedback_.current_region = msg->current_region;
+          navigation_feedback_.tunnel_id = msg->tunnel_id;
+          navigation_feedback_.crossing_started = msg->crossing_started;
+          navigation_feedback_.center_reached = msg->center_reached;
+          navigation_feedback_.exit_reached = msg->exit_reached;
+          if (!navigation_feedback_.operator_target && navigation_target_submitted_ &&
+              navigation_feedback_.target_point == navigation_target_submitted_id_)
+            nav_state_ = navigation_feedback_.state;
+          note_frame_locked("navigation_executor");
+        });
+  }
 
   odom_sub_ = node_->create_subscription<nav_msgs::msg::Odometry>(
       cfg_.odom_topic, 10, [this](const nav_msgs::msg::Odometry::SharedPtr m) {
@@ -215,12 +277,28 @@ RosPorts::RosPorts(rclcpp::Node* node, const RosPortsConfig& cfg) : node_(node),
   register_link("chassis_mode", cfg_.chassis_mode_topic, "std_msgs/msg/Int32", true);
   register_link("spin", cfg_.spin_topic, "std_msgs/msg/Float32", true);
   register_link("fold_cmd", cfg_.fold_cmd_topic, "std_msgs/msg/UInt8", true);
-  register_link("buy_ammo", cfg_.buy_ammo_topic, "std_msgs/msg/Int32", true);
-  register_link("buy_hp", cfg_.buy_hp_topic, "std_msgs/msg/Int32", true);
-  register_link("buy_revive", cfg_.buy_revive_topic, "std_msgs/msg/Int32", true);
-  register_link("attack_cmd", cfg_.attack_cmd_topic, "std_msgs/msg/Int32MultiArray", true);
+  if (cfg_.referee_2027)
+  {
+    register_link("referee_intent", cfg_.referee_intent_topic,
+                  "rm2027_interfaces/msg/RefereeIntent", true);
+    register_link("referee_result", cfg_.referee_result_topic,
+                  "rm2027_interfaces/msg/RefereeResult", false);
+  }
+  else
+  {
+    register_link("buy_ammo", cfg_.buy_ammo_topic, "std_msgs/msg/Int32", true);
+    register_link("buy_hp", cfg_.buy_hp_topic, "std_msgs/msg/Int32", true);
+    register_link("buy_revive", cfg_.buy_revive_topic, "std_msgs/msg/Int32", true);
+  }
+  register_link("aim_intent", cfg_.aim_intent_topic,
+                "rm2027_interfaces/msg/AimCommand", true);
+  register_link("aim_receipt", cfg_.aim_receipt_topic,
+                "rm2027_interfaces/msg/AimReceipt", false);
   // 订阅链路
   register_link("nav_status", cfg_.nav_status_topic, "std_msgs/msg/Int32", false);
+  if (cfg_.navigation_target_client)
+    register_link("navigation_executor", cfg_.navigation_status_topic,
+                  "rm2027_interfaces/msg/NavigationStatus", false);
   register_link("odom", cfg_.odom_topic, "nav_msgs/msg/Odometry", false);
   register_link("fold_state", cfg_.fold_state_topic, "std_msgs/msg/Int32", false);
   register_link("referee", cfg_.referee_topic, "std_msgs/msg/Float64MultiArray", false);
@@ -231,8 +309,6 @@ RosPorts::RosPorts(rclcpp::Node* node, const RosPortsConfig& cfg) : node_(node),
 
   if (cfg_.referee_2027)
   {
-    purchase_pub_ = node_->create_publisher<rm2027_interfaces::msg::SentryCommand>(cfg_.purchase_topic, 10);
-    register_link("purchase", cfg_.purchase_topic, "rm2027_interfaces/msg/SentryCommand", true);
     register_link("robot_status", cfg_.robot_status_topic, "rm2027_interfaces/msg/RobotStatus", false);
     robot_status_sub_ = node_->create_subscription<rm2027_interfaces::msg::RobotStatus>(
         cfg_.robot_status_topic, 10, [this](rm2027_interfaces::msg::RobotStatus::SharedPtr m) {
@@ -261,7 +337,6 @@ RosPorts::RosPorts(rclcpp::Node* node, const RosPortsConfig& cfg) : node_(node),
           sentry_info_ = *m;
           note_frame_locked("sentry_info");
         });
-    purchase_timer_ = node_->create_wall_timer(std::chrono::milliseconds(200), [this]() { service_purchase(); });
   }
 
   RCLCPP_INFO(node_->get_logger(),
@@ -362,6 +437,109 @@ GoalState RosPorts::nav_state()
 {
   std::lock_guard<std::mutex> lock(mtx_);
   return nav_state_;
+}
+
+void RosPorts::submit_navigation_target(const Decision& target)
+{
+  if (!navigation_target_client_) return;
+  if (target.target_valid && !navigation_target_client_->action_server_is_ready()) return;
+
+  NavigationTargetHandle::SharedPtr previous;
+  uint64_t generation = 0;
+  {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (!target.target_valid)
+    {
+      if (!navigation_target_submitted_) return;
+      ++navigation_target_generation_;
+      previous = std::move(navigation_target_handle_);
+      navigation_target_submitted_ = false;
+      navigation_target_submitted_id_ = -1;
+      navigation_target_submitted_generation_ = 0;
+      nav_state_ = kGoalIdle;
+    }
+    else
+    {
+      if (navigation_target_submitted_ &&
+          navigation_target_submitted_id_ == target.target_point &&
+          navigation_target_submitted_generation_ == target.generation)
+        return;
+      ++navigation_target_generation_;
+      generation = navigation_target_generation_;
+      previous = std::move(navigation_target_handle_);
+      navigation_target_submitted_ = true;
+      navigation_target_submitted_id_ = target.target_point;
+      navigation_target_submitted_generation_ = target.generation;
+      navigation_target_ = target;
+      nav_state_ = kGoalRunning;
+    }
+  }
+  if (previous) navigation_target_client_->async_cancel_goal(previous);
+  if (!target.target_valid) return;
+
+  NavigationTarget::Goal goal;
+  goal.target_point_id = target.target_point;
+  auto options = rclcpp_action::Client<NavigationTarget>::SendGoalOptions{};
+  options.goal_response_callback = [this, generation](const NavigationTargetHandle::SharedPtr& handle) {
+    bool stale = false;
+    {
+      std::lock_guard<std::mutex> lock(mtx_);
+      stale = generation != navigation_target_generation_;
+      if (!stale)
+      {
+        navigation_target_handle_ = handle;
+        if (!handle)
+        {
+          navigation_target_submitted_ = false;
+          nav_state_ = kGoalFailure;
+        }
+      }
+    }
+    if (stale && handle) navigation_target_client_->async_cancel_goal(handle);
+  };
+  options.feedback_callback = [this, generation](
+      NavigationTargetHandle::SharedPtr,
+      const std::shared_ptr<const NavigationTarget::Feedback> feedback) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (generation == navigation_target_generation_)
+      navigation_feedback_.phase = feedback->phase;
+  };
+  options.result_callback = [this, generation](const NavigationTargetHandle::WrappedResult& result) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (generation != navigation_target_generation_) return;
+    navigation_target_handle_.reset();
+    if (result.code == rclcpp_action::ResultCode::SUCCEEDED)
+      nav_state_ = kGoalSuccess;
+    else if (result.code == rclcpp_action::ResultCode::ABORTED)
+      nav_state_ = kGoalFailure;
+    else
+      nav_state_ = kGoalIdle;
+  };
+  navigation_target_client_->async_send_goal(goal, options);
+}
+
+Decision RosPorts::navigation_target() const
+{
+  std::lock_guard<std::mutex> lock(mtx_);
+  return navigation_target_;
+}
+
+NavigationFeedback RosPorts::navigation_feedback() const
+{
+  std::lock_guard<std::mutex> lock(mtx_);
+  return navigation_feedback_;
+}
+
+void RosPorts::set_navigation_target(const Decision& target)
+{
+  std::lock_guard<std::mutex> lock(mtx_);
+  navigation_target_ = target;
+}
+
+void RosPorts::set_navigation_feedback(const NavigationFeedback& feedback)
+{
+  std::lock_guard<std::mutex> lock(mtx_);
+  navigation_feedback_ = feedback;
 }
 
 BasePose RosPorts::base_pose()
@@ -471,37 +649,128 @@ OpCmd RosPorts::op_cmd()
 
 void RosPorts::buy_ammo(int rounds)
 {
-  if (cfg_.referee_2027 && !request_purchase(1, rounds)) return;
-  std_msgs::msg::Int32 msg;
-  msg.data = rounds;
-  buy_ammo_pub_->publish(msg);
-  note_tx("buy_ammo");
+  if (!cfg_.referee_2027)
+  {
+    std_msgs::msg::Int32 msg;
+    msg.data = rounds;
+    buy_ammo_pub_->publish(msg);
+    note_tx("buy_ammo");
+    return;
+  }
+  rm2027_interfaces::msg::RefereeIntent intent;
+  intent.operation = rm2027_interfaces::msg::RefereeIntent::AMMO;
+  intent.amount = rounds < 0 ? 0 :
+      static_cast<uint16_t>(std::min(rounds, static_cast<int>(UINT16_MAX)));
+  {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (sim_source_seen_) return;
+    intent.request_id = next_referee_request_id_++;
+    if (next_referee_request_id_ == 0) next_referee_request_id_ = 1;
+  }
+  referee_intent_pub_->publish(intent);
+  note_tx("referee_intent");
 }
 
 void RosPorts::buy_hp(int amount)
 {
-  if (cfg_.referee_2027 && !request_purchase(2, amount)) return;
-  std_msgs::msg::Int32 msg;
-  msg.data = amount;
-  buy_hp_pub_->publish(msg);
-  note_tx("buy_hp");
+  if (!cfg_.referee_2027)
+  {
+    std_msgs::msg::Int32 msg;
+    msg.data = amount;
+    buy_hp_pub_->publish(msg);
+    note_tx("buy_hp");
+    return;
+  }
+  rm2027_interfaces::msg::RefereeIntent intent;
+  intent.operation = rm2027_interfaces::msg::RefereeIntent::HP;
+  intent.amount = amount < 0 ? 0 :
+      static_cast<uint16_t>(std::min(amount, static_cast<int>(UINT16_MAX)));
+  {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (sim_source_seen_) return;
+    intent.request_id = next_referee_request_id_++;
+    if (next_referee_request_id_ == 0) next_referee_request_id_ = 1;
+  }
+  referee_intent_pub_->publish(intent);
+  note_tx("referee_intent");
 }
 
 void RosPorts::buy_revive()
 {
-  if (cfg_.referee_2027 && !request_purchase(3, 1)) return;
-  std_msgs::msg::Int32 msg;
-  msg.data = 1;
-  buy_revive_pub_->publish(msg);
-  note_tx("buy_revive");
+  if (!cfg_.referee_2027)
+  {
+    std_msgs::msg::Int32 msg;
+    msg.data = 1;
+    buy_revive_pub_->publish(msg);
+    note_tx("buy_revive");
+    return;
+  }
+  rm2027_interfaces::msg::RefereeIntent intent;
+  intent.operation = rm2027_interfaces::msg::RefereeIntent::REVIVE;
+  intent.amount = 1;
+  {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (sim_source_seen_) return;
+    intent.request_id = next_referee_request_id_++;
+    if (next_referee_request_id_ == 0) next_referee_request_id_ = 1;
+  }
+  referee_intent_pub_->publish(intent);
+  note_tx("referee_intent");
+}
+
+bool RosPorts::referee_executor_available() const
+{
+  return !cfg_.referee_2027 || referee_intent_pub_->get_subscription_count() > 0;
 }
 
 void RosPorts::attack_cmd(int target_type, int target_id, int fire, int free_fire)
 {
-  std_msgs::msg::Int32MultiArray msg;
-  msg.data = {target_type, target_id, fire, free_fire};
-  attack_pub_->publish(msg);
-  note_tx("attack_cmd");
+  rm2027_interfaces::msg::AimCommand intent;
+  intent.target_type = target_type;
+  intent.target_id = target_id;
+  intent.fire = fire != 0;
+  intent.free_fire = free_fire != 0;
+  {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (has_aim_command_ && last_aim_command_.target_type == intent.target_type &&
+        last_aim_command_.target_id == intent.target_id && last_aim_command_.fire == intent.fire &&
+        last_aim_command_.free_fire == intent.free_fire)
+    {
+      // B calls this intent every tactical tick. Until C acknowledges the
+      // request, repeat the identical request_id so late DDS discovery cannot
+      // turn the one meaningful command change into a permanently lost intent.
+      if (!aim_receipt_ || aim_receipt_->request_id != last_aim_command_.request_id)
+      {
+        intent = last_aim_command_;
+      }
+      else
+      {
+        return;
+      }
+    }
+    else
+    {
+      intent.request_id = next_aim_request_id_++;
+      if (next_aim_request_id_ == 0) next_aim_request_id_ = 1;
+      last_aim_command_ = intent;
+      has_aim_command_ = true;
+      aim_receipt_.reset();
+    }
+  }
+  aim_intent_pub_->publish(intent);
+  note_tx("aim_intent");
+}
+
+std::vector<rm2027_interfaces::msg::RefereeResult> RosPorts::referee_results() const
+{
+  std::lock_guard<std::mutex> lock(mtx_);
+  return referee_results_;
+}
+
+std::optional<rm2027_interfaces::msg::AimReceipt> RosPorts::aim_receipt() const
+{
+  std::lock_guard<std::mutex> lock(mtx_);
+  return aim_receipt_;
 }
 
 double RosPorts::now_s()
@@ -517,87 +786,6 @@ double RosPorts::input_age_ms_locked(const std::string& name)
   if (it == links_.end()) return std::numeric_limits<double>::infinity();
   const double last = link_last_s_[it - links_.begin()];
   return last < 0.0 ? std::numeric_limits<double>::infinity() : (now_s() - last) * 1000.0;
-}
-
-bool RosPorts::request_purchase(int kind, int amount)
-{
-  std::unique_lock<std::mutex> lock(mtx_);
-  const double now = now_s();
-  if (purchase_kind_ != 0 || now < purchase_ready_s_ || sim_source_seen_ ||
-      input_age_ms_locked("referee") + ref_source_age_ms_ > cfg_.referee_stale_ms ||
-      input_age_ms_locked("sentry_info") > cfg_.referee_stale_ms ||
-      ref_.game_progress != 4) return false;
-  if (kind == 1 || kind == 2)
-  {
-    if (ref_.hp <= 0 || !sentry_info_.out_of_combat ||
-        (kind == 1 ? amount != 100 : amount != 1)) return false;
-    if (kind == 2 && ref_.stage_remain_s < 0.0) return false;
-    const int cost = kind == 1 ? 150 :
-        50 + static_cast<int>(std::ceil(std::clamp(420.0 - ref_.stage_remain_s, 0.0, 420.0) / 3.0));
-    const int count = kind == 1 ? sentry_info_.remote_allowance_exchange_times : sentry_info_.remote_hp_exchange_times;
-    if (count >= 15 || ref_.coins < cost ||
-        (kind == 1 && sentry_info_.team_allowance_exchangeable < 100)) return false;
-  }
-  else if (kind == 3)
-  {
-    if (ref_.hp != 0 || (!sentry_info_.can_free_respawn &&
-        (!sentry_info_.can_buy_respawn || ref_.coins < sentry_info_.respawn_cost_coin))) return false;
-  }
-  else return false;
-
-  purchase_command_ = rm2027_interfaces::msg::SentryCommand{};
-  purchase_command_.exchange_allowance_total = sentry_info_.exchanged_projectile_allowance;
-  purchase_command_.remote_allowance_times = sentry_info_.remote_allowance_exchange_times + (kind == 1 ? 1 : 0);
-  purchase_command_.remote_hp_times = sentry_info_.remote_hp_exchange_times + (kind == 2 ? 1 : 0);
-  purchase_command_.confirm_respawn = kind == 3;
-  purchase_command_.confirm_buy_respawn = kind == 3 && !sentry_info_.can_free_respawn;
-  purchase_kind_ = kind;
-  purchase_started_s_ = now;
-  purchase_ready_s_ = now + 6.0;
-  const auto command = purchase_command_;
-  lock.unlock();
-  purchase_pub_->publish(command);
-  note_tx("purchase");
-  return true;
-}
-
-void RosPorts::service_purchase()
-{
-  std::unique_lock<std::mutex> lock(mtx_);
-  if (purchase_kind_ == 0) return;
-  const double now = now_s();
-  const bool fresh = input_age_ms_locked("referee") + ref_source_age_ms_ <= cfg_.referee_stale_ms;
-  if (sim_source_seen_ || (fresh && ref_.game_progress != 4) ||
-      (fresh && purchase_kind_ == 3 && ref_.hp > 0))
-  {
-    // Explicitly withdraw resurrection flags from the bridge's hold window.
-    purchase_command_.confirm_respawn = false;
-    purchase_command_.confirm_buy_respawn = false;
-    const auto command = purchase_command_;
-    purchase_kind_ = 0;
-    purchase_ready_s_ = now;
-    lock.unlock();
-    purchase_pub_->publish(command);
-    note_tx("purchase");
-    return;
-  }
-  if (input_age_ms_locked("sentry_info") <= cfg_.referee_stale_ms &&
-      ((purchase_kind_ == 1 && sentry_info_.remote_allowance_exchange_times >= purchase_command_.remote_allowance_times) ||
-       (purchase_kind_ == 2 && sentry_info_.remote_hp_exchange_times >= purchase_command_.remote_hp_times)))
-  {
-    purchase_kind_ = 0;
-    purchase_ready_s_ = now + 6.0; // Counter acknowledgment precedes actual delivery.
-    return;
-  }
-  if (fresh && !sim_source_seen_ && now - purchase_started_s_ <= 12.0 &&
-      input_age_ms_locked("sentry_info") <= cfg_.referee_stale_ms &&
-      ((purchase_kind_ == 3 && ref_.hp == 0) || (purchase_kind_ != 3 && ref_.hp > 0)))
-  {
-    const auto command = purchase_command_;
-    lock.unlock();
-    purchase_pub_->publish(command); // Retransmit the same counter, never skip it.
-    note_tx("purchase");
-  }
 }
 
 void RosPorts::register_link(const std::string& name, const std::string& topic,

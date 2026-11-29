@@ -70,7 +70,9 @@ struct TreeBench
   std::shared_ptr<ControlledPorts> ports = std::make_shared<ControlledPorts>();
   std::shared_ptr<const Config> config;
   BT::Blackboard::Ptr blackboard;
+  BT::Blackboard::Ptr navigation_blackboard;
   BT::Tree tree;
+  BT::Tree navigation_tree;
 
   explicit TreeBench(const Config& cfg)
   {
@@ -78,9 +80,14 @@ struct TreeBench
     PlanState plan;
     plan.current_region = cfg.start_region;
     blackboard = make_blackboard(config, ports, std::move(plan));
+    PlanState navigation_plan;
+    navigation_plan.current_region = cfg.start_region;
+    navigation_blackboard = make_blackboard(config, ports, std::move(navigation_plan));
     BT::BehaviorTreeFactory factory;
     register_nodes(factory);
     tree = factory.createTreeFromFile(SRC_DIR "/trees/main.xml", blackboard);
+    navigation_tree = factory.createTreeFromFile(
+        SRC_DIR "/trees/navigation_executor.xml", navigation_blackboard);
     ports->pose = {2.0, 5.0, 0.0, 0, true};
     ports->ref.game_progress = 4;
     ports->ref.hp = 400;
@@ -93,6 +100,16 @@ struct TreeBench
     ports->time_s += dt;
     ports->pose.stamp_ms = static_cast<uint64_t>(ports->time_s * 1000.0);
     tree.tickOnce();
+    navigation_tree.tickOnce();
+    const auto nav_plan = navigation_blackboard->get<PlanState>("plan");
+    const auto nav_exec = navigation_blackboard->get<ExecState>("execution");
+    const auto nav_target = navigation_blackboard->get<Decision>("target");
+    ports->nav_feedback = NavigationFeedback{
+        true, ports->nav_state(), nav_target.target_point, nav_target.generation,
+        nav_plan.current_region, nav_exec.tunnel.active() ? nav_exec.tunnel.tunnel : -1,
+        nav_exec.tunnel.active() ? 2 : (nav_target.operator_target ? 3 : 1),
+        nav_target.operator_target, nav_exec.tunnel.crossing_started,
+        nav_exec.tunnel.center_reached, nav_exec.tunnel.exit_reached};
   }
   void repeat(int count = 5) { for (int i = 0; i < count; ++i) tick(); }
   bool until(const std::function<bool()>& ready, int max_ticks = 20)
@@ -397,7 +414,7 @@ static void test_new_coordinates_replace_old_and_get_fresh_timers()
   b.click(8.25, 8.5, 2);
   b.tick();
   CHECK(b.target(8.25, 8.5));
-  CHECK(b.ports->cancel_count == cancelled + 1);
+  CHECK(b.ports->cancel_count == cancelled);
   b.arrive(8.25, 8.5);
   b.tick();
   b.tick(19.9);
@@ -509,6 +526,92 @@ static void start_crossing(TreeBench& b)
   CHECK(b.ports->fold == kFoldFolded);
   CHECK(b.ports->through_poses.size() == 2);
   CHECK(b.target(11, 5));
+}
+
+static void test_cross_region_operator_replacement_does_not_cancel_new_entry_goal()
+{
+  TreeBench b(corridor_cfg());
+  b.click(6.25, 7.5);  // Own an ordinary goal in the current region first.
+  b.tick();
+  CHECK(b.target(6.25, 7.5));
+  const int goals = b.ports->goal_count;
+  const int cancels = b.ports->cancel_count;
+
+  // A later click in the other region replaces that goal with the tunnel entry.
+  // /nav_cancel is unscoped and may be delivered after /goal_pose across topics.
+  b.click(17.25, 7.5, 2);
+  b.tick();
+  CHECK(b.target(9, 5));
+  CHECK(b.ports->goal_count == goals + 1);
+  CHECK(b.ports->cancel_count == cancels);
+}
+
+static void test_tunnel_route_can_be_replaced_before_reaching_entry()
+{
+  TreeBench b(corridor_cfg());
+  b.click(15, 5);
+  b.tick();
+  CHECK(b.target(9, 5));
+  const int goals = b.ports->goal_count;
+  const int cancels = b.ports->cancel_count;
+
+  b.click(6.25, 7.5, 2);
+  b.tick();
+  CHECK(b.ports->cancel_count == cancels + 1);
+  CHECK(b.ports->goal_count == goals);
+  CHECK(b.until([&] { return b.target(6.25, 7.5); }));
+  CHECK(b.ports->goal_count == goals + 1);
+  CHECK(b.ports->cancel_count == cancels + 1);
+  const auto execution = b.navigation_blackboard->get<ExecState>("execution");
+  CHECK(!execution.tunnel.active());
+}
+
+static void test_empty_target_during_entry_cancel_keeps_transaction_stopped()
+{
+  TreeBench b(corridor_cfg());
+  Decision original;
+  original.target_point = 11;
+  original.target = b.config->points[2];
+  original.target_valid = true;
+  b.ports->set_navigation_target(original);
+  auto tick_navigation = [&] {
+    b.ports->time_s += 0.05;
+    b.ports->pose.stamp_ms = static_cast<uint64_t>(b.ports->time_s * 1000.0);
+    b.navigation_tree.tickOnce();
+    const auto plan = b.navigation_blackboard->get<PlanState>("plan");
+    const auto execution = b.navigation_blackboard->get<ExecState>("execution");
+    const auto target = b.navigation_blackboard->get<Decision>("target");
+    b.ports->nav_feedback = NavigationFeedback{
+        true, b.ports->nav_state(), target.target_point, target.generation,
+        plan.current_region, execution.tunnel.active() ? execution.tunnel.tunnel : -1,
+        execution.tunnel.active() ? 2 : (target.operator_target ? 3 : 1),
+        target.operator_target, execution.tunnel.crossing_started,
+        execution.tunnel.center_reached, execution.tunnel.exit_reached};
+  };
+
+  tick_navigation();
+  CHECK(b.target(9, 5));
+  const int goals = b.ports->goal_count;
+  const int cancels = b.ports->cancel_count;
+
+  b.ports->set_navigation_target(Decision{});
+  tick_navigation();
+  auto execution = b.navigation_blackboard->get<ExecState>("execution");
+  CHECK(execution.tunnel.active() && !execution.tunnel.crossing_started);
+  CHECK(b.ports->goal_count == goals && b.ports->cancel_count == cancels + 1);
+  CHECK(b.ports->stop_count > 0 && b.ports->spin_last_w == 0.0);
+
+  Decision replacement = original;
+  replacement.target_point = 30;
+  replacement.generation += 1;
+  replacement.target.pos = {17.0, 5.0};
+  replacement.target.region = 1;
+  b.ports->set_navigation_target(replacement);
+  tick_navigation();
+  execution = b.navigation_blackboard->get<ExecState>("execution");
+  CHECK(execution.tunnel.active() && !execution.tunnel.crossing_started);
+  CHECK(execution.tunnel.after_point == 30);
+  CHECK(b.ports->goal_count == goals + 1 && b.ports->through_count == 0);
 }
 
 static void test_region_geometry_free_click_and_invalid_click_preserves_task()
@@ -683,6 +786,49 @@ static void test_tunnel_waits_for_confirmed_fold_with_explicit_stop()
   CHECK(b.target(11, 5));
 }
 
+static void test_target_change_at_entry_preserves_tunnel_and_retries_fold()
+{
+  TreeBench b(corridor_cfg());
+  b.ports->confirm_fold = false;
+  b.click(15, 5);
+  b.tick();
+  CHECK(b.target(9, 5));
+  const int entry_goals = b.ports->goal_count;
+  const int entry_cancels = b.ports->cancel_count;
+
+  // A target change outside the mouth keeps an identical first tunnel route.
+  b.click(16, 5, 2);
+  b.tick();
+  CHECK(b.ports->goal_count == entry_goals && b.ports->cancel_count == entry_cancels);
+
+  b.arrive(9, 5);
+  CHECK(b.until([&] { return b.ports->fold_cmd_count == 1; }));
+  const int goals = b.ports->goal_count;
+  const int cancels = b.ports->cancel_count;
+
+  // A new point on the same side must also keep an already reached entry.
+  b.click(17, 5, 3);
+  b.tick();
+  CHECK(b.ports->goal_count == goals && b.ports->cancel_count == cancels);
+  CHECK(b.ports->fold_cmd_count == 1 && b.ports->through_count == 0);
+  auto execution = b.navigation_blackboard->get<ExecState>("execution");
+  CHECK(execution.tunnel.active() && execution.tunnel.entry_arrived_s >= 0.0);
+
+  // Each fold attempt times out after three seconds, then retries after cooldown.
+  b.tick(3.1);
+  execution = b.navigation_blackboard->get<ExecState>("execution");
+  CHECK(execution.tunnel.active() && execution.tunnel.entry_arrived_s >= 0.0);
+  CHECK(b.ports->fold_cmd_count == 1 && b.ports->through_count == 0);
+  b.tick(4.9);
+  CHECK(b.ports->fold_cmd_count == 1);
+  b.tick(0.2);
+  CHECK(b.ports->fold_cmd_count == 2 && b.ports->through_count == 0);
+
+  b.ports->fold = kFoldFolded;
+  CHECK(b.until([&] { return b.ports->through_count == 1; }));
+  CHECK(b.ports->through_poses.size() == 2);
+}
+
 static void test_tunnel_recovery_preserves_actual_center_progress()
 {
   for (bool past_center : {false, true})
@@ -729,6 +875,42 @@ static void test_exit_unfold_failure_does_not_cross_again()
   CHECK(b.ports->through_count == through);
   b.ports->fold = kFoldUnfolded;
   CHECK(b.until([&] { return b.target(15, 5); }));
+}
+
+static void test_successful_exit_allows_immediate_reverse_crossing()
+{
+  TreeBench b(corridor_cfg());
+  start_crossing(b);
+  b.arrive(11, 5);
+  CHECK(b.until([&] {
+    return !b.navigation_blackboard->get<ExecState>("execution").tunnel.active();
+  }));
+  CHECK(b.ports->fold == kFoldUnfolded);
+
+  b.ports->confirm_fold = false;
+  b.click(6.25, 7.5, 2);
+  CHECK(b.until([&] { return b.ports->fold_cmd_count == 2; }));
+  auto execution = b.navigation_blackboard->get<ExecState>("execution");
+  CHECK(execution.tunnel.active() && execution.tunnel.crossing_started);
+  CHECK(execution.tunnel.entry_arrived_s >= 0.0);
+  CHECK(b.ports->through_count == 1 && b.ports->fold == kFoldUnfolded);
+
+  b.repeat();
+  CHECK(b.ports->through_count == 1);
+  b.ports->fold = kFoldFolded;
+  CHECK(b.until([&] { return b.ports->through_count == 2; }));
+  CHECK(b.ports->fold == kFoldFolded);
+}
+
+static void test_unproven_tunnel_position_still_waits_for_folded_state()
+{
+  TreeBench b(corridor_cfg());
+  b.ports->pose.x = 10.2;
+  b.ports->op = {1, 4, 11};
+  b.tick();
+  CHECK(b.ports->fold_cmd_count == 0);
+  CHECK(b.ports->through_count == 0);
+  CHECK(b.ports->stop_count > 0);
 }
 
 static void test_match_end_during_crossing_preserves_fold_and_clears_task()
@@ -929,6 +1111,10 @@ int main()
   test_failure_waits_two_seconds_and_duplicate_does_not_clear_retry();
   test_navigation_timeout_is_per_attempt_not_task_lifetime();
   test_rejected_navigation_and_empty_target_stop();
+  test_cross_region_operator_replacement_does_not_cancel_new_entry_goal();
+  test_tunnel_route_can_be_replaced_before_reaching_entry();
+  test_empty_target_during_entry_cancel_keeps_transaction_stopped();
+  test_target_change_at_entry_preserves_tunnel_and_retries_fold();
   test_region_geometry_free_click_and_invalid_click_preserves_task();
   test_new_click_during_crossing_finishes_safe_transaction();
   test_arbitrary_click_crosses_multiple_tunnels_then_original_goal();
@@ -937,6 +1123,8 @@ int main()
   test_tunnel_waits_for_confirmed_fold_with_explicit_stop();
   test_tunnel_recovery_preserves_actual_center_progress();
   test_exit_unfold_failure_does_not_cross_again();
+  test_successful_exit_allows_immediate_reverse_crossing();
+  test_unproven_tunnel_position_still_waits_for_folded_state();
   test_match_end_during_crossing_preserves_fold_and_clears_task();
   test_no_pose_unknown_fold_and_missing_action_never_go_direct();
   test_unsubmitted_crossing_can_be_replaced_outside_but_not_inside();

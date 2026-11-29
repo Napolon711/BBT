@@ -37,7 +37,8 @@ target_link_libraries(bbt_decide_core PUBLIC yaml-cpp)
 # 行为树节点：直接编排任务选择、导航、机构与失败恢复。
 add_library(bbt_decide_bt src/bt.cpp)
 target_compile_definitions(bbt_decide_bt PRIVATE
-  BBT_TREE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/trees/main.xml")
+  BBT_TREE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/trees/main.xml"
+  BBT_NAV_TREE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/trees/navigation_executor.xml")
 target_link_libraries(bbt_decide_bt PUBLIC bbt_decide_core behaviortree_cpp::behaviortree_cpp)
 
 # ROS 适配层：抽象 Ports ↔ 真实话题（本包唯一数据进出口）
@@ -50,13 +51,26 @@ add_executable(bbt_decide_node src/main.cpp)
 ament_target_dependencies(bbt_decide_node rclcpp std_msgs ament_index_cpp)
 target_link_libraries(bbt_decide_node bbt_decide_core bbt_decide_bt bbt_decide_ros)
 
+# B (NavigationExecutor) owns navigation, tunnel crossing, folding and chassis outputs.
+add_executable(navigation_executor_node src/navigation_executor_main.cpp)
+ament_target_dependencies(navigation_executor_node rclcpp rclcpp_action std_msgs ament_index_cpp rm2027_interfaces)
+target_link_libraries(navigation_executor_node bbt_decide_core bbt_decide_bt bbt_decide_ros)
+
+# A and C are long-lived command executors; the rule tree sends typed intents only.
+add_executable(referee_executor_node src/referee_executor_main.cpp)
+ament_target_dependencies(referee_executor_node rclcpp std_msgs rm2027_interfaces)
+add_executable(aim_executor_node src/aim_executor_main.cpp)
+ament_target_dependencies(aim_executor_node rclcpp std_msgs rm2027_interfaces)
+
 install(TARGETS bbt_decide_core bbt_decide_bt bbt_decide_ros
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
   RUNTIME DESTINATION lib/${PROJECT_NAME})
-install(TARGETS bbt_decide_node RUNTIME DESTINATION lib/${PROJECT_NAME})
+install(TARGETS bbt_decide_node navigation_executor_node referee_executor_node aim_executor_node
+  RUNTIME DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY include/ DESTINATION include)
 install(DIRECTORY trees config DESTINATION share/${PROJECT_NAME})
+install(FILES launch/bbt.launch.py DESTINATION share/${PROJECT_NAME}/launch)
 
 if(BUILD_TESTING)
   enable_testing()
@@ -92,14 +106,24 @@ if(BUILD_TESTING)
     ENVIRONMENT "ROS_DOMAIN_ID=197;ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST")
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   add_test(NAME bbt_decide_node_test COMMAND ${Python3_EXECUTABLE}
-    ${CMAKE_CURRENT_SOURCE_DIR}/test/node_integration_test.py $<TARGET_FILE:bbt_decide_node>)
-  set_tests_properties(bbt_decide_node_test PROPERTIES TIMEOUT 20)
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/node_integration_test.py
+    $<TARGET_FILE:bbt_decide_node> $<TARGET_FILE:navigation_executor_node>
+    $<TARGET_FILE:referee_executor_node> $<TARGET_FILE:aim_executor_node>)
+  set_tests_properties(bbt_decide_node_test PROPERTIES TIMEOUT 45)
+  add_test(NAME bbt_referee_aim_executor_test COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/executor_integration_test.py
+    $<TARGET_FILE:referee_executor_node> $<TARGET_FILE:aim_executor_node>)
+  set_tests_properties(bbt_referee_aim_executor_test PROPERTIES TIMEOUT 30)
+  add_test(NAME bbt_navigation_executor_shutdown_test COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/navigation_executor_shutdown_test.py
+    $<TARGET_FILE:navigation_executor_node>)
+  set_tests_properties(bbt_navigation_executor_shutdown_test PROPERTIES TIMEOUT 15)
   add_test(NAME bbt_arena_adapter_test COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/arena/test_support.py)
   add_test(NAME bbt_arena_navigation_test COMMAND ${Python3_EXECUTABLE} -m unittest
     tools.arena.test_bridge tools.test_check_tunnel_suite tools.test_bbt_demo
     tools.test_tunnel_runner tools.test_acceptance_provenance tools.test_analyze_bbt_run
-    tools.test_align_map)
+    tools.test_align_map tools.test_bbt_processes)
   set_tests_properties(bbt_arena_navigation_test PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../.." TIMEOUT 30)
 endif()

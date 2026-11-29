@@ -163,11 +163,13 @@ void ordinary_failure(const Config& cfg, Ports& io, ExecState& ex, const Decisio
   explicit_stop(io, ex);
 }
 
-void tunnel_failure(const Config& cfg, Ports& io, const Sense& sensed, ExecState& ex)
+void tunnel_failure(const Config& cfg, Ports& io, const Sense& sensed, ExecState& ex,
+                    bool preserve_entry = false)
 {
   remember_tunnel_progress(sensed, ex.tunnel);
   const double blocked_until = io.now_s() + cfg.tunnel_retry_cooldown_s;
-  if (!ex.tunnel.crossing_started) ex.tunnel = {};
+  const bool entry_owned = preserve_entry && ex.tunnel.entry_arrived_s >= 0.0;
+  if (!ex.tunnel.crossing_started && !entry_owned) ex.tunnel = {};
   ex.tunnel.block_until_s = blocked_until;
   ex.tunnel.fold_requested_s = -1.0;
   ex.tunnel.unfold_requested_s = -1.0;
@@ -198,7 +200,15 @@ void consume_operator(PlanState& plan)
 Status read_inputs(const Config& cfg, Ports& io, PlanState& plan, Sense& sensed)
 {
   sensed = sense(io, cfg, io.now_s());
+  if (sensed.navigation.valid) plan.current_region = sensed.navigation.current_region;
   handle_operator(io, cfg, plan);
+  return Status::SUCCESS;
+}
+
+Status read_decision_inputs(const Config& cfg, Ports& io, PlanState& plan, Sense& sensed)
+{
+  sensed = sense(io, cfg, io.now_s());
+  if (sensed.navigation.valid) plan.current_region = sensed.navigation.current_region;
   return Status::SUCCESS;
 }
 
@@ -220,8 +230,10 @@ Status standby(Ports& io, PlanState& plan, ExecState& ex, Decision& decision)
   if (!ex.standby_cleaned)
   {
     ex.stop_sent = false;
-    explicit_stop(io, ex);
+    io.submit_navigation_target(Decision{});
+    io.set_navigation_target(Decision{});
     ex.tunnel = {};
+    ex.recent_exit = {};
     ex.retry_until_s = 0.0;
     plan.cur_point = -1;
     plan.cur_target_valid = false;
@@ -235,6 +247,14 @@ Status standby(Ports& io, PlanState& plan, ExecState& ex, Decision& decision)
   decision = {};
   ex.match_on = false;
   return Status::RUNNING;
+}
+
+Status navigation_standby(Ports& io, PlanState& plan, ExecState& ex, Decision& decision)
+{
+  const bool was_active = ex.match_on || ex.navigation.active() || ex.tunnel.active();
+  const auto status = standby(io, plan, ex, decision);
+  if (was_active) explicit_stop(io, ex);
+  return status;
 }
 
 Status observe_operator(Ports& io, PlanState& plan, const ExecState& ex, const Sense& sensed)
@@ -296,23 +316,82 @@ Status commit_target(const Config& cfg, Ports& io, PlanState& plan, Decision& de
   return Status::SUCCESS;
 }
 
+Status accept_navigation_target(Ports& io, PlanState& plan, Decision& decision)
+{
+  const bool same = plan.cur_target_valid == decision.target_valid &&
+      (!decision.target_valid || (plan.cur_point == decision.target_point &&
+       plan.cur_generation == decision.generation &&
+       plan.cur_operator_target == decision.operator_target));
+  if (!same)
+  {
+    plan.cur_point = decision.target_point;
+    plan.cur_target = decision.target;
+    plan.cur_target_valid = decision.target_valid;
+    plan.cur_operator_target = decision.operator_target;
+    plan.cur_generation = decision.generation;
+    plan.cur_since_s = io.now_s();
+    plan.cur_arrived = false;
+  }
+  return Status::SUCCESS;
+}
+
 bool needs_tunnel(const Config& cfg, const PlanState& plan, const ExecState& ex, const Decision& decision)
 {
   return cfg.enable_tunnel && (ex.tunnel.active() ||
       (decision.target_valid && decision.target.region != plan.current_region));
 }
 
+bool at_tunnel_mouth(const Config& cfg, const Sense& sensed,
+                     const TunnelTransaction& tunnel)
+{
+  if (!sensed.pos_valid) return false;
+  const double along = project_param(sensed.pos, tunnel.entry, tunnel.exit);
+  return along >= 0.0 && along <= 1.0 &&
+      dist_to_segment(sensed.pos, tunnel.entry, tunnel.exit) < cfg.in_tunnel_margin_m;
+}
+
+bool same_tunnel_route(const Config& cfg, const PlanState& plan, const Sense& sensed,
+                       const TunnelTransaction& tunnel, const Decision& decision)
+{
+  if (!decision.target_valid || !sensed.pos_valid) return false;
+  const auto route = route_tunnels(cfg, plan.current_region, decision.target.region,
+                                   &sensed.pos);
+  if (route.empty() || route.front() != tunnel.tunnel) return false;
+  const auto& definition = cfg.tunnels[route.front()];
+  const int side = definition.align_region[0] == plan.current_region ? 0 :
+                   definition.align_region[1] == plan.current_region ? 1 : -1;
+  return side >= 0 && definition.align_region[1 - side] == tunnel.exit_region &&
+      dist(definition.align[side], tunnel.entry) < 1e-6 &&
+      dist(definition.align[1 - side], tunnel.exit) < 1e-6;
+}
+
 Status prepare_tunnel(const Config& cfg, Ports& io, const Sense& sensed, const PlanState& plan, ExecState& ex, const Decision& decision)
 {
   auto& t = ex.tunnel;
-  // Before crossing is committed, a new target may choose a different first tunnel.
+  // Cancel/replace may briefly clear the target; keep an uncommitted entry stopped and owned.
+  if (t.active() && !t.crossing_started && !decision.target_valid)
+    return Status::FAILURE;
+
+  // Target identity can change while the physical entry transaction remains valid.
   if (t.active() && !t.crossing_started &&
       (t.after_point != decision.target_point || t.generation != decision.generation))
   {
-    cancel_owned_navigation(io, ex);
-    const double cooldown = t.block_until_s;
-    t = {};
-    t.block_until_s = cooldown;
+    const bool keep_entry = t.entry_arrived_s >= 0.0 || at_tunnel_mouth(cfg, sensed, t);
+    if (keep_entry || same_tunnel_route(cfg, plan, sensed, t, decision))
+    {
+      if (decision.target_valid)
+      {
+        t.after_point = decision.target_point;
+        t.generation = decision.generation;
+      }
+    }
+    else
+    {
+      const double cooldown = t.block_until_s;
+      t = {};
+      t.block_until_s = cooldown;
+      forget_navigation(ex);
+    }
   }
   if (t.active())
   {
@@ -327,6 +406,11 @@ Status prepare_tunnel(const Config& cfg, Ports& io, const Sense& sensed, const P
   const auto& definition = cfg.tunnels[route.front()];
   const int side = definition.align_region[0] == plan.current_region ? 0 :
                    definition.align_region[1] == plan.current_region ? 1 : -1;
+  const bool confirmed_exit = side >= 0 && ex.recent_exit.valid() &&
+      ex.recent_exit.tunnel == route.front() &&
+      ex.recent_exit.region == plan.current_region &&
+      dist(ex.recent_exit.point, definition.align[side]) < 1e-6;
+  if (ex.recent_exit.valid() && !confirmed_exit) ex.recent_exit = {};
   const int geometric_region = region_for_position(cfg, sensed.pos);
   if (side < 0 || dist(definition.align[0], definition.align[1]) < 1e-6 ||
       io.fold_state() == kFoldUnknown ||
@@ -339,12 +423,11 @@ Status prepare_tunnel(const Config& cfg, Ports& io, const Sense& sensed, const P
   const bool in_mouth = along >= 0.0 && along <= 1.0 &&
       dist_to_segment(sensed.pos, definition.align[0], definition.align[1]) <
           cfg.in_tunnel_margin_m;
-  if (in_mouth && io.fold_state() != kFoldFolded)
+  if (in_mouth && io.fold_state() != kFoldFolded && !confirmed_exit)
   {
     tunnel_failure(cfg, io, sensed, ex);
     return Status::FAILURE;
   }
-  cancel_owned_navigation(io, ex);
   t.tunnel = route.front();
   t.after_point = decision.target_point;
   t.generation = decision.generation;
@@ -356,6 +439,7 @@ Status prepare_tunnel(const Config& cfg, Ports& io, const Sense& sensed, const P
   t.crossing_started = in_mouth;
   t.center_reached = !t.has_center;
   if (in_mouth) t.entry_arrived_s = io.now_s();
+  if (confirmed_exit) ex.recent_exit = {};
   remember_tunnel_progress(sensed, t);
   return Status::SUCCESS;
 }
@@ -366,7 +450,8 @@ Status navigate_entry(const Config& cfg, Ports& io, const Sense& sensed, ExecSta
   if (t.entry_arrived_s >= 0.0) return Status::SUCCESS;
   if (ex.navigation.purpose != Purpose::tunnel_entry)
   {
-    cancel_owned_navigation(io, ex);
+    // nav_set_goal replaces the current topic goal. Do not precede it with an
+    // unscoped /nav_cancel: ROS does not order delivery across those topics.
     if (!io.nav_set_goal(t.entry.x, t.entry.y))
     {
       tunnel_failure(cfg, io, sensed, ex);
@@ -394,12 +479,13 @@ Status request_fold(const Config& cfg, Ports& io, const Sense& sensed, ExecState
   {
     if (!io.fold_set(fold))
     {
-      tunnel_failure(cfg, io, sensed, ex);
+      tunnel_failure(cfg, io, sensed, ex, fold);
       return Status::RUNNING;
     }
     requested_s = io.now_s();
   }
-  else if (io.now_s() - requested_s >= cfg.fold_timeout_s) tunnel_failure(cfg, io, sensed, ex);
+  else if (io.now_s() - requested_s >= cfg.fold_timeout_s)
+    tunnel_failure(cfg, io, sensed, ex, fold);
   return Status::RUNNING;
 }
 
@@ -437,7 +523,9 @@ Status traverse_tunnel(const Config& cfg, Ports& io, const Sense& sensed, PlanSt
 
 Status submit_ordinary(const Config& cfg, Ports& io, ExecState& ex, const Decision& decision)
 {
-  cancel_owned_navigation(io, ex);
+  ex.recent_exit = {};
+  // The Ports contract makes this a replacement. A separate Empty cancel may
+  // arrive after the new PoseStamped and erase the replacement request.
   if (!io.nav_set_goal(decision.target.pos.x, decision.target.pos.y))
   {
     ordinary_failure(cfg, io, ex, decision);
@@ -486,6 +574,9 @@ void register_nodes(BT::BehaviorTreeFactory& factory)
   action("ReadInputs", [](const Settings& c, const IO& p, PlanState& m, Sense& s) {
     return read_inputs(*c, *p, m, s);
   }, config, io, plan, output<Sense>("sense"));
+  action("ReadDecisionFacts", [](const Settings& c, const IO& p, PlanState& m, Sense& s) {
+    return read_decision_inputs(*c, *p, m, s);
+  }, config, io, plan, output<Sense>("sense"));
   condition("MatchRunning", [](const Sense& s) { return s.match_running; }, sense_in);
   action("BeginMatch", [](const Settings& c, const IO& p, PlanState& m, ExecState& e) {
     return begin_match(*c, *p, m, e);
@@ -493,6 +584,17 @@ void register_nodes(BT::BehaviorTreeFactory& factory)
   action("Standby", [](const IO& p, PlanState& m, ExecState& e, Decision& d) {
     return standby(*p, m, e, d);
   }, io, plan, execution, target_out);
+  action("NavigationStandby", [](const IO& p, PlanState& m, ExecState& e, Decision& d) {
+    return navigation_standby(*p, m, e, d);
+  }, io, plan, execution, target_out);
+  action("ReadNavigationTarget", [](const IO& p, Decision& d) {
+    d = p->navigation_target();
+    return Status::SUCCESS;
+  }, io, target);
+  action("SubmitNavigationTarget", [](const IO& p, const Decision& d) {
+    p->submit_navigation_target(d);
+    return Status::RUNNING;
+  }, io, target_in);
   action("UpdateHomeLatch", [](const Settings& c, const Sense& s, PlanState& m) {
     update_home_latch(s, *c, m); return Status::SUCCESS;
   }, config, sense_in, plan);
@@ -501,6 +603,9 @@ void register_nodes(BT::BehaviorTreeFactory& factory)
   }, io, plan, execution_in, sense_in);
 
   condition("AutoBuyEnabled", [](const Settings& c) { return c->enable_auto_buy; }, config);
+  condition("RefereeExecutorReady", [](const IO& p) {
+    return p->referee_executor_available();
+  }, io);
   condition("AmmoPurchaseDue", [](const Settings& c, const IO& p, const Sense& s, const PlanState& m) {
     return c->ammo_buy_min_shots >= 0 && s.shots >= 0 && s.shots < c->ammo_buy_min_shots &&
       s.coins >= c->ammo_buy_min_coins && s.remote_ammo_pool != 0 && p->now_s() >= m.buy_ammo_next_s;
@@ -563,13 +668,17 @@ void register_nodes(BT::BehaviorTreeFactory& factory)
   }, config, io, plan_in, target_out);
   action("SelectPatrol", [](const Settings& c, const IO& p, const Sense& s,
                             PlanState& m, const ExecState& e, Decision& d) {
-    const int owned = e.navigation.purpose == Purpose::ordinary ? e.applied_goal : -2;
+    const int owned = s.navigation.valid ? s.navigation.target_point :
+        (e.navigation.purpose == Purpose::ordinary ? e.applied_goal : -2);
     select_point(*p, d, find_point(*c, pick_patrol(s, *c, m, p->now_s(), owned)));
     return Status::SUCCESS;
   }, config, io, sense_in, plan, execution_in, target_out);
   action("CommitTarget", [](const Settings& c, const IO& p, PlanState& m, Decision& d) {
     return commit_target(*c, *p, m, d);
   }, config, io, plan, target);
+  action("AcceptNavigationTarget", [](const IO& p, PlanState& m, Decision& d) {
+    return accept_navigation_target(*p, m, d);
+  }, io, plan, target);
 
   condition("NeedsTunnel", [](const Settings& c, const PlanState& m, const ExecState& e, const Decision& d) {
     return needs_tunnel(*c, m, e, d);
@@ -613,6 +722,8 @@ void register_nodes(BT::BehaviorTreeFactory& factory)
     return traverse_tunnel(*c, *p, s, m, e);
   }, config, io, sense_in, plan, execution);
   action("CompleteTunnel", [](ExecState& e) {
+    if (e.tunnel.exit_reached)
+      e.recent_exit = {e.tunnel.tunnel, e.tunnel.exit_region, e.tunnel.exit};
     e.tunnel = {}; forget_navigation(e); return Status::RUNNING;
   }, execution);
 
@@ -642,13 +753,29 @@ int step(Ports& ports, const Config& cfg, PlanState& plan, ExecState& execution,
 {
   auto config = std::make_shared<const Config>(cfg);
   auto io = std::shared_ptr<Ports>(&ports, [](Ports*) {});
-  auto board = make_blackboard(config, io, plan, execution);
+  auto decision_board = make_blackboard(config, io, plan, {});
+  auto navigation_board = make_blackboard(config, io, plan, execution);
   BT::BehaviorTreeFactory factory;
   register_nodes(factory);
-  auto tree = factory.createTreeFromFile(BBT_TREE_PATH, board);
-  tree.tickOnce();
-  plan = board->get<PlanState>("plan");
-  execution = board->get<ExecState>("execution");
-  return execution.tunnel.active() ? execution.tunnel.after_point : board->get<Decision>("target").target_point;
+  auto decision_tree = factory.createTreeFromFile(BBT_TREE_PATH, decision_board);
+  auto navigation_tree = factory.createTreeFromFile(BBT_NAV_TREE_PATH, navigation_board);
+  decision_tree.tickOnce();
+  navigation_tree.tickOnce();
+  const auto decision_plan = decision_board->get<PlanState>("plan");
+  const auto navigation_plan = navigation_board->get<PlanState>("plan");
+  plan = decision_plan;
+  plan.current_region = navigation_plan.current_region;
+  plan.op_active = navigation_plan.op_active;
+  plan.op_goal = navigation_plan.op_goal;
+  plan.op_target = navigation_plan.op_target;
+  plan.op_generation = navigation_plan.op_generation;
+  plan.op_seq_seen = navigation_plan.op_seq_seen;
+  plan.op_since_s = navigation_plan.op_since_s;
+  plan.op_arrived_s = navigation_plan.op_arrived_s;
+  plan.op_clear_since_s = navigation_plan.op_clear_since_s;
+  execution = navigation_board->get<ExecState>("execution");
+  const auto decision = decision_board->get<Decision>("target");
+  const auto active = navigation_board->get<Decision>("target");
+  return active.operator_target ? active.target_point : decision.target_point;
 }
 } // namespace bbt_decide

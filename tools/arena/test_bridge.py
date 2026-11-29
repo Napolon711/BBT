@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from geometry_msgs.msg import PoseStamped
 from std_msgs.msg import Empty
-from arena.bridge import InterfaceBridge
+from arena.bridge import InterfaceBridge, replay_decision
 from arena import support
 from arena.support import FrameMap, NavController
 
@@ -82,6 +82,16 @@ def finish(coroutine):
     except StopIteration as done:
         return done.value
     raise AssertionError('Action still waiting')
+
+
+class ReplayCompatibilityTests(unittest.TestCase):
+    def test_reason_is_dual_published_for_old_hud_and_new_readers(self):
+        trace = {'seq': 17, 'phase': 2, 'current_region': 4, 'target_point': 31,
+                 'tunnel': 5, 'target_xy': [1.0, 2.0]}
+        decision = replay_decision(trace, 'blue', (1.0, 2.0), (2, 1, 1, 0))
+        self.assertEqual(decision['rl_reason'], decision['decision_reason'])
+        self.assertIn('BBT 保底', decision['rl_reason'])
+        self.assertEqual(decision['bbt_trace'], trace)
 
 
 class NavigationContractTests(unittest.TestCase):

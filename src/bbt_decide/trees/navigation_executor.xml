@@ -1,0 +1,123 @@
+<?xml version="1.0"?>
+<!-- B owns navigation, region routing, tunnel traversal, folding, and operator override. -->
+<root BTCPP_format="4" main_tree_to_execute="NavigationExecutor">
+  <BehaviorTree ID="NavigationExecutor">
+    <ReactiveSequence name="navigation_tick">
+      <ReadInputs name="read_nav_inputs" config="{config}" io="{io}" plan="{plan}" sense="{sense}"/>
+      <ReadNavigationTarget name="read_decision_target" io="{io}" target="{target}"/>
+      <ReactiveFallback name="match_or_stop">
+        <ReactiveSequence name="active_navigation">
+          <MatchRunning name="match_running" sense="{sense}"/>
+          <BeginMatch name="begin_match" config="{config}" io="{io}" plan="{plan}" execution="{execution}"/>
+          <ObserveOperator name="observe_operator" io="{io}" plan="{plan}" execution="{execution}" sense="{sense}"/>
+          <ForceSuccess name="target_selection_is_optional">
+            <Fallback name="operator_or_decision_target">
+              <Sequence name="operator_target">
+              <HasOperatorTarget name="has_operator_task" plan="{plan}"/>
+              <Fallback name="release_or_keep_operator">
+                <ForceFailure name="release_and_resume_decision">
+                  <Sequence name="release_operator_if_ready">
+                    <OperatorHoldElapsed name="operator_hold_elapsed" config="{config}" io="{io}" plan="{plan}"/>
+                    <Fallback name="operator_release_reason">
+                      <HomeLatched name="home_requires_release" plan="{plan}"/>
+                      <OperatorClearElapsed name="operator_clear_elapsed" config="{config}" io="{io}" plan="{plan}"/>
+                    </Fallback>
+                    <ConsumeOperator name="consume_operator" plan="{plan}"/>
+                  </Sequence>
+                </ForceFailure>
+                <Sequence name="keep_operator_target">
+                  <HasOperatorTarget name="operator_task_still_active" plan="{plan}"/>
+                  <SelectOperator name="select_operator" io="{io}" plan="{plan}" target="{target}"/>
+                </Sequence>
+              </Fallback>
+              </Sequence>
+              <HasTarget name="decision_target_available" target="{target}"/>
+            </Fallback>
+          </ForceSuccess>
+          <AcceptNavigationTarget name="accept_navigation_target" io="{io}" plan="{plan}" target="{target}"/>
+          <ReactiveFallback name="execute_target_or_stop">
+            <ReactiveSequence name="execute_tunnel_route">
+              <NeedsTunnel name="needs_tunnel" config="{config}" plan="{plan}" execution="{execution}" target="{target}"/>
+              <ReactiveFallback name="prepare_tunnel_or_stop">
+                <ReactiveSequence name="prepared_tunnel">
+                  <PrepareTunnel name="prepare_tunnel" config="{config}" io="{io}" sense="{sense}" plan="{plan}"
+                    execution="{execution}" target="{target}"/>
+                  <TunnelQuiet name="tunnel_quiet" io="{io}"/>
+                  <ReactiveFallback name="tunnel_execution_priority">
+                    <ReactiveSequence name="wait_tunnel_cooldown">
+                      <TunnelCooldown name="tunnel_cooldown" io="{io}" execution="{execution}"/>
+                      <WaitStopped name="stop_during_tunnel_cooldown" io="{io}" execution="{execution}"/>
+                    </ReactiveSequence>
+                    <ReactiveSequence name="finish_tunnel_exit">
+                      <TunnelExitReached name="tunnel_exit_reached" execution="{execution}"/>
+                      <ExplicitStop name="stop_at_tunnel_exit" io="{io}" execution="{execution}"/>
+                      <ReactiveFallback name="confirm_or_request_unfold">
+                        <Unfolded name="unfolded" io="{io}"/>
+                        <RequestUnfold name="request_unfold" config="{config}" io="{io}" sense="{sense}"
+                          execution="{execution}"/>
+                      </ReactiveFallback>
+                      <CompleteTunnel name="complete_tunnel" execution="{execution}"/>
+                    </ReactiveSequence>
+                    <ReactiveSequence name="fail_crossing_if_unfolded">
+                      <CrossingNavigationActive name="crossing_navigation_active" execution="{execution}"/>
+                      <Inverter name="fold_confirmation_lost">
+                        <Folded name="crossing_fold_confirmed" io="{io}"/>
+                      </Inverter>
+                      <FailTunnel name="fail_tunnel" config="{config}" io="{io}" sense="{sense}"
+                        execution="{execution}"/>
+                    </ReactiveSequence>
+                    <ReactiveSequence name="enter_fold_and_traverse">
+                      <ReactiveFallback name="committed_crossing_or_entry">
+                        <CrossingCommitted name="crossing_committed" execution="{execution}"/>
+                        <NavigateEntry name="navigate_entry" config="{config}" io="{io}" sense="{sense}"
+                          execution="{execution}"/>
+                      </ReactiveFallback>
+                      <ReactiveFallback name="confirm_or_request_fold">
+                        <Folded name="entry_fold_confirmed" io="{io}"/>
+                        <ReactiveSequence name="stop_before_fold_request">
+                          <ExplicitStop name="stop_before_folding" io="{io}" execution="{execution}"/>
+                          <RequestFold name="request_fold" config="{config}" io="{io}" sense="{sense}"
+                            execution="{execution}"/>
+                        </ReactiveSequence>
+                      </ReactiveFallback>
+                      <TraverseTunnel name="traverse_tunnel" config="{config}" io="{io}" sense="{sense}"
+                        plan="{plan}" execution="{execution}"/>
+                    </ReactiveSequence>
+                  </ReactiveFallback>
+                </ReactiveSequence>
+                <WaitStopped name="stop_when_tunnel_unavailable" io="{io}" execution="{execution}"/>
+              </ReactiveFallback>
+            </ReactiveSequence>
+            <ReactiveSequence name="execute_ordinary_target">
+              <HasTarget name="has_target" target="{target}"/>
+              <ReactiveFallback name="ordinary_navigation_priority">
+                <ReactiveSequence name="monitor_owned_navigation">
+                  <OwnsOrdinaryRequest name="owns_ordinary_request" execution="{execution}" target="{target}"/>
+                  <ReactiveFallback name="fail_or_keep_navigation">
+                    <ReactiveSequence name="handle_ordinary_failure">
+                      <OrdinaryFailed name="ordinary_failed" config="{config}" io="{io}" execution="{execution}"/>
+                      <FailOrdinary name="fail_ordinary" config="{config}" io="{io}" execution="{execution}"
+                        target="{target}"/>
+                    </ReactiveSequence>
+                    <TacticalKeep name="tactical_keep" config="{config}" io="{io}" execution="{execution}"
+                      target="{target}"/>
+                  </ReactiveFallback>
+                </ReactiveSequence>
+                <ReactiveSequence name="wait_ordinary_retry">
+                  <OrdinaryRetryBlocked name="ordinary_retry_blocked" io="{io}" execution="{execution}"
+                    target="{target}"/>
+                  <WaitStopped name="stop_during_ordinary_retry" io="{io}" execution="{execution}"/>
+                </ReactiveSequence>
+                <SubmitOrdinary name="submit_ordinary" config="{config}" io="{io}" execution="{execution}"
+                  target="{target}"/>
+              </ReactiveFallback>
+            </ReactiveSequence>
+            <WaitStopped name="stop_without_target" io="{io}" execution="{execution}"/>
+          </ReactiveFallback>
+        </ReactiveSequence>
+        <NavigationStandby name="navigation_standby" io="{io}" plan="{plan}" execution="{execution}"
+          target="{target}"/>
+      </ReactiveFallback>
+    </ReactiveSequence>
+  </BehaviorTree>
+</root>

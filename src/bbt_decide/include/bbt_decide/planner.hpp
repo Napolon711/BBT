@@ -57,6 +57,7 @@ struct Sense
   Vec2 pos;                         // 当前位置，单位 m
   bool pos_valid = false;           // 位姿是否可信（新鲜且有效）
   GoalState nav_state = kGoalIdle;  // 导航目标状态
+  NavigationFeedback navigation;   // 状态与当前区域由独立 B 执行器维护
   // ---- 前哨（2027 前哨阵地争夺；R/B 已由桥按我方颜色映射，这里只有"我方/对方"）----
   // known = 血量及控制状态均已知：未知的一侧不参与争夺判定（不知道就当没事，别乱跑）。
   bool our_outpost_known = false;   // 我方前哨数据是否有效
@@ -132,6 +133,15 @@ struct TunnelTransaction
   bool active() const { return tunnel >= 0; }
 };
 
+// One-shot evidence that a successful tunnel action reached this exit.
+struct TunnelExitEvidence
+{
+  int tunnel = -1;
+  int region = -1;
+  Vec2 point;
+  bool valid() const { return tunnel >= 0 && region >= 0; }
+};
+
 // The purpose records the external navigation request owner, not a business workflow phase.
 enum class NavigationPurpose { none, ordinary, tunnel_entry, tunnel_crossing };
 struct NavigationRequest
@@ -154,6 +164,7 @@ struct ExecState
   bool stop_sent = false;
   double goal_since_s = 0.0;
   TunnelTransaction tunnel;
+  TunnelExitEvidence recent_exit;
   bool match_on = false;
   bool standby_cleaned = true;
 };

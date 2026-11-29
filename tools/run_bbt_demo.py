@@ -18,6 +18,8 @@ import time
 import traceback
 import yaml
 
+from bbt_processes import NODE_NAMES
+
 ROOT=Path(__file__).resolve().parents[1]
 
 def save(path,value):path.write_text(json.dumps(value,ensure_ascii=False,indent=2,allow_nan=False))
@@ -91,7 +93,9 @@ def main():
         rules=json.loads((args.arena_root/'config/rules.json').read_text())
         controller.serial.purchase_cap=int(rules['rulebook_2027']['economy']['ammo']['17mm']['team_purchase_cap'])
         save(out/'source_manifest.json',dict(config_sha256=digest(cfg_path),runner_sha256=digest(Path(__file__)),
-            decision_sha256=digest(ROOT/'install/bbt_decide/lib/bbt_decide/bbt_decide_node'),
+            process_launcher_sha256=digest(ROOT/'tools/bbt_processes.py'),
+            **{f'{name}_sha256':digest(ROOT/'install/bbt_decide/lib/bbt_decide'/name)
+               for name in NODE_NAMES},
             serial_sha256=digest(ROOT/'install/ros2_libxr/lib/ros2_libxr/ros2_libxr_node'),**driver_manifest))
         controller.start();started=time.monotonic();next_source=0.;next_progress=0.;held={};snapshots=[]
         from std_msgs.msg import Float64MultiArray
@@ -142,7 +146,7 @@ def main():
             other_max_displacement_m=stats.other_displacement)
         save(out/'result.json',result);save(out/'timeline.json',snapshots);save(out/'events.json',events)
         recorder.close(result,[],frame);recorder=None
-        close_controller(controller);controller=None;match.close();match=None
+        controller.close();controller=None;match.close();match=None
         print('演示已结束，回放已保存；正在验证所有实际物理输入与场景刺激。',flush=True)
         # Factory supplies the exact same explicit scenario, not a ranked match.
         class VerificationMatch(DemoMatch):
@@ -155,7 +159,9 @@ def main():
         checks=demo_checks(snapshots,events,result,cfg,verification)
         manifest=json.loads((out/'source_manifest.json').read_text())
         checks['production_config_unchanged']=digest(cfg_path)==manifest['config_sha256']
-        checks['production_binary_unchanged']=digest(ROOT/'install/bbt_decide/lib/bbt_decide/bbt_decide_node')==manifest['decision_sha256']
+        checks['production_binaries_unchanged']=all(
+            digest(ROOT/'install/bbt_decide/lib/bbt_decide'/name)==manifest[f'{name}_sha256']
+            for name in NODE_NAMES)
         validation=dict(passed=all(checks.values()),feature_demo=True,diagnostic=True,checks=checks,
             final_time_s=result['time'],winner=result['winner'],reason=result['reason'],replay=str(out/'replay.json'),
             scripted_state_edits=schedule,initial_training=training,
@@ -166,7 +172,7 @@ def main():
         error=''.join(traceback.format_exception(exc));(out/'failure.txt').write_text(error);raise
     finally:
         if recorder:recorder.frames.closed=True
-        if controller:close_controller(controller)
+        if controller:controller.close()
         if match:match.close()
         if old_binary is None:os.environ.pop('RMUC_SIM_BINARY',None)
         else:os.environ['RMUC_SIM_BINARY']=old_binary

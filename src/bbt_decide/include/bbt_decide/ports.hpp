@@ -46,6 +46,21 @@ enum FoldState : int
   kFoldUnfolded = 4    // 已展开：常规导航状态（默认目标状态）
 };
 
+struct NavigationFeedback
+{
+  bool valid = false;
+  GoalState state = kGoalIdle;
+  int target_point = -1;
+  uint64_t generation = 0;
+  int current_region = 0;
+  int tunnel_id = -1;
+  int phase = 0;
+  bool operator_target = false;
+  bool crossing_started = false;
+  bool center_reached = false;
+  bool exit_reached = false;
+};
+
 // 端口集合：决策树看到的全部外部能力。全部纯虚，适配层各写一份实现。
 class Ports
 {
@@ -109,6 +124,13 @@ public:
   // 同一条只处理一次，决策只消费"指点"，人工买类忽略。
   virtual OpCmd op_cmd() { return OpCmd{}; }
 
+  // Decision -> NavigationExecutor. The decision layer submits only the final
+  // point intent; the executor owns coordinates, routing, and physical progress.
+  virtual void submit_navigation_target(const Decision& target) { (void)target; }
+  virtual Decision navigation_target() const { return Decision{}; }
+  virtual NavigationFeedback navigation_feedback() const { return {}; }
+  virtual void set_navigation_target(const Decision& target) { (void)target; }
+
   // ---- 购买（决策层自动买的输出口；操作手的买指令不经这里）----
   // 自动买弹下单：血/弹低了、金币够，决策层自己调（见 run_auto_buy）。
   // 参数：rounds — 买弹发数。默认实现丢弃。
@@ -117,6 +139,8 @@ public:
   virtual void buy_hp(int amount) { (void)amount; }
   // 自动买复活下单（hp==0 即阵亡）。默认实现丢弃。
   virtual void buy_revive() {}
+  // D waits for historical purchase validation/retry to be available.
+  virtual bool referee_executor_available() const { return true; }
 
   // ---- 时间 ----
   // 单调时钟，单位 s。所有计时（驻留/超时/冷却）都以它为基准。
@@ -169,6 +193,8 @@ public:
   int unfold_cmd_count = 0;// fold_set(false) 被调用的累计次数
 
   OpCmd op;                     // op_cmd() 原样返回；测试里手动填（seq 递增模拟新指令）
+  Decision nav_target;
+  NavigationFeedback nav_feedback;
   int buy_ammo_calls = 0;       // 自动买弹下单次数
   int buy_ammo_param = 0;       // 最近一次买弹发数
   int buy_hp_calls = 0;         // 自动买血下单次数
@@ -233,6 +259,10 @@ public:
   int fold_state() override { return fold; }
   RefereeSnapshot referee() override { return ref; }
   OpCmd op_cmd() override { return op; }
+  void submit_navigation_target(const Decision& target) override { nav_target = target; }
+  Decision navigation_target() const override { return nav_target; }
+  NavigationFeedback navigation_feedback() const override { return nav_feedback; }
+  void set_navigation_target(const Decision& target) override { nav_target = target; }
   void buy_ammo(int rounds) override
   {
     ++buy_ammo_calls;

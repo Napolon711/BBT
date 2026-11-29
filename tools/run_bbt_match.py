@@ -29,6 +29,8 @@ import traceback
 
 import yaml
 
+from bbt_processes import NODE_NAMES, failed_process, read_process_logs, start_bbt, stop_bbt
+
 ROOT = Path(__file__).resolve().parents[1]
 TEAMS = ('red', 'blue')
 OTHER_SLOTS = [1, 3, 4, 6]
@@ -216,22 +218,20 @@ class TeamController:
         self.node.create_subscription(SentryCommand, '/referee/sentry_command', purchase, 10)
         self.thread = threading.Thread(target=self.executor.spin, daemon=True)
         self.thread.start()
-        self.log = (self.output / 'decision.log').open('w')
-        self.process = None
+        self.processes = {}
         self.match_output = output
         self.distance = 0.;self.previous = self.fmap.to_field_xy(sentry['x'], sentry['y'])
         self.fire_intent_ticks = self.fire_action_ticks = 0
 
     def start(self):
         env = dict(os.environ, ROS_DOMAIN_ID=str(self.domain), ROS_LOG_DIR=str(self.output / 'ros_logs'))
-        self.process = subprocess.Popen([str(ROOT / 'install/bbt_decide/lib/bbt_decide/bbt_decide_node'),
-            '--ros-args', '-p', f'config_file:={self.match_output}/decision.sim.yaml', '-p', 'data_source:=sim',
-            '-p', f'own_team:={self.team}', '-p', "referee_protocol:='2027'",
-            '-p', f'tree_file:={ROOT}/src/bbt_decide/trees/main.xml'], stdout=self.log, stderr=self.log, env=env)
+        self.processes = start_bbt(self.match_output / 'decision.sim.yaml', self.team, 'sim',
+            self.output / 'process_logs', tree_file=ROOT / 'src/bbt_decide/trees/main.xml', env=env)
 
     def update(self, robot, observation, frame, api, sdk):
-        if self.process.poll() is not None:
-            raise RuntimeError(f'{self.team} BBT exited; see {self.output}/decision.log')
+        failed = failed_process(self.processes)
+        if failed is not None:
+            raise RuntimeError(f'{self.team} BBT {failed[0]} exited with {failed[1]}\n' + read_process_logs(self.processes))
         self.time_s = self.bridge.time_s = frame['time']
         position = self.bridge.publish_observation(robot, observation, frame, self.fold)
         self.distance += math.dist(position, self.previous);self.previous = position
@@ -260,10 +260,7 @@ class TeamController:
             fire_intent_ticks=self.fire_intent_ticks, fire_action_ticks=self.fire_action_ticks)
 
     def close(self):
-        if self.process is not None and self.process.poll() is None:
-            self.process.terminate()
-            try:self.process.wait(timeout=4)
-            except subprocess.TimeoutExpired:self.process.kill();self.process.wait()
+        stop_bbt(self.processes)
         from geometry_msgs.msg import Twist
         with self.bridge.lock:
             self.bridge.goal=self.bridge.pending_goal=None
@@ -271,7 +268,7 @@ class TeamController:
             if future and not future.done():future.set_result(False)
         self.bridge.pub_velocity.publish(Twist());self.executor.wake()
         self.serial.close();self.executor.shutdown();self.thread.join(timeout=3)
-        self.node.destroy_node();self.context.shutdown();self.interfaces.close();self.log.close()
+        self.node.destroy_node();self.context.shutdown();self.interfaces.close()
 
 
 def main():
@@ -314,9 +311,10 @@ def main():
     (output / 'policy_assignments.json').write_text(json.dumps(assignment_record, indent=2, ensure_ascii=False))
     manifest = dict(config=dict(path=str(args.config.resolve()), sha256=digest(args.config)),
         policies=list(assignments.values()),
-        production=dict(decision_sha256=digest(ROOT / 'install/bbt_decide/lib/bbt_decide/bbt_decide_node'),
-            serial_sha256=digest(ROOT / 'install/ros2_libxr/lib/ros2_libxr/ros2_libxr_node')),
-        adapters={name: digest(ROOT / 'tools' / name) for name in ('run_bbt_match.py', 'arena/bridge.py', 'arena/support.py', 'arena/serial_emulator.py')})
+        production={**{f'{name}_sha256': digest(ROOT / 'install/bbt_decide/lib/bbt_decide' / name)
+                        for name in NODE_NAMES},
+            'serial_sha256':digest(ROOT / 'install/ros2_libxr/lib/ros2_libxr/ros2_libxr_node')},
+        adapters={name: digest(ROOT / 'tools' / name) for name in ('run_bbt_match.py', 'bbt_processes.py', 'arena/bridge.py', 'arena/support.py', 'arena/serial_emulator.py')})
     (output / 'source_manifest.json').write_text(json.dumps(manifest, indent=2))
     match = Match(seed=args.seed, duration=420, map_name='rmuc2027',
         lineups=lineups)

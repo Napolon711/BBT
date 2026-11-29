@@ -1,16 +1,18 @@
 // BBT ROS 适配层：真实话题是唯一输入/输出通道。
 // 实车：27BT-UC 的 14 元素 /referee/summary + RobotStatus/RobotHP/FieldEvent/SentryInfo。
 // 兼容 UC 的 10–14 元素可选尾字段、Arena 的 9 元素及旧 BBT 的完整 19 元素摘要。
-// 购买执行口为 /referee/sentry_command；/sentry/buy_* 只作意图观测，不可二次执行。
+// A RefereeExecutor 唯一执行 /referee/sentry_command；决策侧只发 /referee/intent。
+// C AimExecutor 转发 /aim_executor/intent 到 /sentry/attack_cmd，并回报 receipt。
 // /referee/operator_cmd：Float64 [type,param,seq,x,y]；仿真 ID 指点另用 /sentry/operator_point。
 // 折叠状态需持续刷新；新指令清除旧完成值，反馈超过 fold_stale_ms 按未知处理。
-// 底盘速度、模式、折叠、攻击意图及导航话题详见 README.md 和 docs/电控接口文档.md。
+// 底盘速度、模式、折叠、攻击意图及导航话题的设计见 docs/decision-logic.md；本文件属存量旧实现，未按该方案修改。
 #pragma once
 
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/twist.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <nav2_msgs/action/navigate_through_poses.hpp>
+#include <rm2027_interfaces/action/navigation_target.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/empty.hpp>
@@ -24,11 +26,16 @@
 #include <rm2027_interfaces/msg/robot_hp.hpp>
 #include <rm2027_interfaces/msg/robot_status.hpp>
 #include <rm2027_interfaces/msg/sentry_info.hpp>
-#include <rm2027_interfaces/msg/sentry_command.hpp>
+#include <rm2027_interfaces/msg/navigation_status.hpp>
+#include <rm2027_interfaces/msg/referee_intent.hpp>
+#include <rm2027_interfaces/msg/referee_result.hpp>
+#include <rm2027_interfaces/msg/aim_command.hpp>
+#include <rm2027_interfaces/msg/aim_receipt.hpp>
 
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -49,9 +56,11 @@ struct RosPortsConfig
   std::string robot_hp_topic = "/referee/robot_hp";
   std::string field_event_topic = "/referee/field_event";
   std::string sentry_info_topic = "/referee/sentry_info";
-  std::string purchase_topic = "/referee/sentry_command";
   std::string nav_goal_topic = "/goal_pose";
   std::string nav_through_poses_action = "/navigate_through_poses";
+  std::string navigation_target_action = "/navigation_executor/navigate";
+  std::string navigation_status_topic = "/navigation_executor/status";
+  bool navigation_target_client = true;
   std::string nav_status_topic = "/nav_status";
   std::string nav_cancel_topic = "/nav_cancel";
   std::string odom_topic = "/odom";
@@ -63,10 +72,14 @@ struct RosPortsConfig
   std::string referee_topic = "/referee/summary";
   std::string op_cmd_topic = "/sentry/operator_point";    // Int32 ID 指点；可空
   std::string op_cmd_xy_topic = "/referee/operator_cmd";  // Float64 坐标指点；可空
-  std::string buy_ammo_topic = "/sentry/buy_ammo";
-  std::string buy_hp_topic = "/sentry/buy_hp";
-  std::string buy_revive_topic = "/sentry/buy_revive";
-  std::string attack_cmd_topic = "/sentry/attack_cmd";
+  std::string referee_intent_topic = "/referee/intent";
+  std::string referee_result_topic = "/referee/result";
+  std::string aim_intent_topic = "/aim_executor/intent";
+  std::string aim_receipt_topic = "/aim_executor/result";
+  std::string buy_ammo_topic = "/sentry/buy_ammo";       // legacy protocol only
+  std::string buy_hp_topic = "/sentry/buy_hp";           // legacy protocol only
+  std::string buy_revive_topic = "/sentry/buy_revive";   // legacy protocol only
+  std::string attack_cmd_topic = "/sentry/attack_cmd";   // C owns publication in 2027 mode
   std::string data_source_topic = "/sentry/data_source";
   int mode_independent = 1;  // 底盘模式枚举里的 INDEPENDENT（比赛开始沿切一次）
 };
@@ -94,7 +107,7 @@ public:
   // 构造：按配置建好全部 publisher / subscription。
   // 参数：node — 非拥有的节点指针（只用来建 pub/sub、取时钟和 logger，由调用方保活）；
   //       cfg — 话题名等，值拷贝进成员。
-  // 副作用：按配置创建话题及购买重发定时器。
+  // 副作用：按配置创建话题；A owns purchase retries, C owns attack forwarding.
   RosPorts(rclcpp::Node* node, const RosPortsConfig& cfg);
 
   // ---- 哨兵导航 ----
@@ -106,6 +119,13 @@ public:
   void nav_cancel() override;
   // 普通导航读 /nav_status，过洞只读本次 Action 的状态。
   GoalState nav_state() override;
+  void submit_navigation_target(const Decision& target) override;
+  Decision navigation_target() const override;
+  NavigationFeedback navigation_feedback() const override;
+  void set_navigation_target(const Decision& target) override;
+  void set_navigation_feedback(const NavigationFeedback& feedback);
+  std::vector<rm2027_interfaces::msg::RefereeResult> referee_results() const;
+  std::optional<rm2027_interfaces::msg::AimReceipt> aim_receipt() const;
   // 读最近一帧 /odom 的位姿快照；valid = 收到过至少一帧。
   BasePose base_pose() override;
 
@@ -127,15 +147,14 @@ public:
   // 按本地到达顺序取下一条新指令；seq == 0 = 队列已空。
   OpCmd op_cmd() override;
 
-  // ---- 自动购买下单（决策层自己决定何时买，见 planner 的 run_auto_buy）----
-  // 实车下发 SentryCommand 并发布买弹意图；到账从
-  // /referee/summary 里看（血量/弹量涨了就是到账）。
+  // ---- 自动购买意图（规则层决定何时买；2027 由 A 校验、生成命令并重试）----
   void buy_ammo(int rounds) override;
   // 远程回血一次（amount=1），恢复量由裁判决定。
   void buy_hp(int amount) override;
-  // 发 /sentry/buy_revive（Int32 1）。
+  // 2027：发 RefereeIntent(REVIVE)；legacy：保留 /sentry/buy_revive。
   void buy_revive() override;
-  // 发 /sentry/attack_cmd（Int32MultiArray(4) 自瞄意图提示；电控可忽略）。
+  bool referee_executor_available() const override;
+  // 发 /aim_executor/intent；C 负责到 /sentry/attack_cmd 的转发与 receipt。
   void attack_cmd(int target_type, int target_id, int fire, int free_fire) override;
 
   // ---- 时间 ----
@@ -152,7 +171,6 @@ public:
   void enable_data_source_guard();
   // 是否听到过自称 "sim" 的发送方。
   bool sim_source_seen();
-  void service_purchase();
 
 private:
   // 注册一条链路（记进 links_）。
@@ -165,10 +183,19 @@ private:
   // 按语义名找链路（须持锁），找不到返回 end()。
   std::vector<LinkStat>::iterator find_link_locked(const std::string& name);
   double input_age_ms_locked(const std::string& name);
-  bool request_purchase(int kind, int amount);
   uint64_t replace_navigation(GoalState state, bool topic_goal = false);
   using ThroughPoses = nav2_msgs::action::NavigateThroughPoses;
   using ThroughHandle = rclcpp_action::ClientGoalHandle<ThroughPoses>;
+  using NavigationTarget = rm2027_interfaces::action::NavigationTarget;
+  using NavigationTargetHandle = rclcpp_action::ClientGoalHandle<NavigationTarget>;
+  rclcpp_action::Client<NavigationTarget>::SharedPtr navigation_target_client_;
+  NavigationTargetHandle::SharedPtr navigation_target_handle_;
+  uint64_t navigation_target_generation_ = 0;
+  uint64_t navigation_target_submitted_generation_ = 0;
+  int navigation_target_submitted_id_ = -1;
+  bool navigation_target_submitted_ = false;
+  Decision navigation_target_;
+  NavigationFeedback navigation_feedback_;
   rclcpp_action::Client<ThroughPoses>::SharedPtr through_client_;
   ThroughHandle::SharedPtr through_handle_;
   uint64_t nav_generation_ = 0;
@@ -187,7 +214,6 @@ private:
   rclcpp::Publisher<std_msgs::msg::Int32>::SharedPtr buy_ammo_pub_;
   rclcpp::Publisher<std_msgs::msg::Int32>::SharedPtr buy_hp_pub_;
   rclcpp::Publisher<std_msgs::msg::Int32>::SharedPtr buy_revive_pub_;
-  rclcpp::Publisher<std_msgs::msg::Int32MultiArray>::SharedPtr attack_pub_;
   rclcpp::SubscriptionBase::SharedPtr nav_status_sub_;
   rclcpp::SubscriptionBase::SharedPtr odom_sub_;
   rclcpp::SubscriptionBase::SharedPtr fold_state_sub_;
@@ -195,20 +221,24 @@ private:
   rclcpp::SubscriptionBase::SharedPtr op_cmd_sub_;     // 操作手指令 Int32 版（可空 = 不建）
   rclcpp::SubscriptionBase::SharedPtr op_cmd_xy_sub_;  // 操作手指令 Float64 坐标版（可空）
   rclcpp::SubscriptionBase::SharedPtr source_sub_;  // data_source（守卫开启后才有）
+  rclcpp::SubscriptionBase::SharedPtr navigation_status_sub_;
+  rclcpp::SubscriptionBase::SharedPtr referee_result_sub_, aim_receipt_sub_;
 
   // 状态缓存（读写都要 mtx_）
   rclcpp::SubscriptionBase::SharedPtr robot_status_sub_, robot_hp_sub_, field_event_sub_, sentry_info_sub_;
-  rclcpp::Publisher<rm2027_interfaces::msg::SentryCommand>::SharedPtr purchase_pub_;
-  rclcpp::TimerBase::SharedPtr purchase_timer_;
+  rclcpp::Publisher<rm2027_interfaces::msg::RefereeIntent>::SharedPtr referee_intent_pub_;
+  rclcpp::Publisher<rm2027_interfaces::msg::AimCommand>::SharedPtr aim_intent_pub_;
   rm2027_interfaces::msg::RobotStatus robot_status_;
   rm2027_interfaces::msg::RobotHP robot_hp_;
   rm2027_interfaces::msg::FieldEvent field_event_;
   rm2027_interfaces::msg::SentryInfo sentry_info_;
   double ref_source_age_ms_ = 0.0;
-  rm2027_interfaces::msg::SentryCommand purchase_command_;
-  int purchase_kind_ = 0; // 0 无 / 1 买弹 / 2 回血 / 3 复活；未确认请求不跳号
-  double purchase_started_s_ = 0.0;
-  double purchase_ready_s_ = 0.0;
+  mutable std::vector<rm2027_interfaces::msg::RefereeResult> referee_results_;
+  std::optional<rm2027_interfaces::msg::AimReceipt> aim_receipt_;
+  uint64_t next_referee_request_id_ = 0;
+  uint64_t next_aim_request_id_ = 0;
+  rm2027_interfaces::msg::AimCommand last_aim_command_;
+  bool has_aim_command_ = false;
   int chassis_mode_ = -1;
   mutable std::mutex mtx_;
   GoalState nav_state_ = kGoalIdle;  // 导航状态缓存

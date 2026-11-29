@@ -27,6 +27,7 @@ import yaml
 from check_tunnel_suite import roof_for,validate
 from arena.navigation_constraints import bumps_clearance
 from build_acceptance_receipt import validate_receipt, digest
+from bbt_processes import NODE_NAMES, failed_process, read_process_logs, start_bbt, stop_bbt
 
 ROOT=Path(__file__).resolve().parents[1]
 REGIONS={'own_low':0,'own_high':1,'mid':2,'enemy_low':3,'enemy_high':4}
@@ -49,7 +50,8 @@ def runtime_snapshot(install):
     if not spec or not spec.origin or not Path(spec.origin).resolve().is_relative_to((install/'rm2027_interfaces').resolve()):
         raise RuntimeError(f'Python interface resolves outside build receipt: {spec}')
     libraries = {}
-    for executable in ('bbt_decide/lib/bbt_decide/bbt_decide_node', 'ros2_libxr/lib/ros2_libxr/ros2_libxr_node'):
+    executables = tuple(f'bbt_decide/lib/bbt_decide/{name}' for name in NODE_NAMES) + ('ros2_libxr/lib/ros2_libxr/ros2_libxr_node',)
+    for executable in executables:
         output = subprocess.check_output(['ldd', str(install/executable)], text=True)
         if 'not found' in output:
             raise RuntimeError(f'Unresolved dynamic dependency of {executable}: {output}')
@@ -66,12 +68,12 @@ def runtime_snapshot(install):
 
 
 def source_manifest(arena):
-    paths=list((ROOT/'tools/arena').glob('*.py'))+[ROOT/'tools/run_tunnel_suite.py',ROOT/'tools/check_tunnel_suite.py',ROOT/'tools/build_acceptance_receipt.py',ROOT/'src/ros2_libxr/scripts/fake_lower_machine.py']
+    paths=list((ROOT/'tools/arena').glob('*.py'))+[ROOT/'tools/run_tunnel_suite.py',ROOT/'tools/bbt_processes.py',ROOT/'tools/check_tunnel_suite.py',ROOT/'tools/build_acceptance_receipt.py',ROOT/'src/ros2_libxr/scripts/fake_lower_machine.py']
     paths+=list((ROOT/'src/bbt_decide/src').glob('*.cpp'))
     paths+=list((ROOT/'src/bbt_decide/include/bbt_decide').glob('*.hpp'))
     paths += [ROOT/p for p in ('src/bbt_decide/config/decision.yaml','src/bbt_decide/trees/main.xml',
               )]
-    paths += [install_root()/p for p in ('bbt_decide/lib/bbt_decide/bbt_decide_node','ros2_libxr/lib/ros2_libxr/ros2_libxr_node')]
+    paths += [install_root()/p for p in tuple(f'bbt_decide/lib/bbt_decide/{name}' for name in NODE_NAMES) + ('ros2_libxr/lib/ros2_libxr/ros2_libxr_node',)]
     paths += [arena/p for p in ('config/rules.json','rmuc_arena/engine.py','rmuc_arena/sdk.py',
               'simulation/target/release/rmuc-sim','simulation/src/physics.rs')]
     return dict(arena_root=str(arena),files={str(p):digest(p) for p in sorted(set(paths))})
@@ -331,7 +333,7 @@ def run_one(args,index,direction):
     metadata=dict(api_version=3,seed=args.seed,duration=420,dt=DT,policy_interval=POLICY_INTERVAL,season='2027',map='rmuc2027',match_mode='standard',
         rules_hash=case['rules_hash'],engine_hash=case['engine_hash'],teams={args.team:dict(name='BBT保底六洞验收',version='BBT-fallback',mode='team'),fmap.enemy_team:dict(name='静止对照',version='idle',mode='team')},tunnel_acceptance=case)
     rec=support.ReplayRecorder(out/'replay.json',metadata,{k:frame[k] for k in STATIC_FRAME_KEYS if k in frame},hz=5,step_s=DT)
-    trajectory=(out/'trajectory.jsonl').open('w');rows=[];decision=None;decision_log=(out/'decision.log').open('w')
+    trajectory=(out/'trajectory.jsonl').open('w');rows=[];processes={};process_log_dir=out/'process_logs'
     started=time.monotonic();next_announce=0.;last_command=-1.;phase='prepare_fold';held={};settled=0;complete_at=None;error=None;prep_goal=0
     last_xy=None;last_radius=0.;last_progress=-10.
     try:
@@ -360,12 +362,13 @@ def run_one(args,index,direction):
                     else:preparation.cancel();stop_pub.publish(Twist());phase='prepare_unfold';last_command=-1.
             if phase=='prepare_unfold' and sentry['transform_progress']<=.001 and speed<=.12:
                 case.update(test_start_s=frame['time'],serial_at_test_start=dict(serial.rx_count))
-                command=[str(install_root()/'bbt_decide/lib/bbt_decide/bbt_decide_node'),'--ros-args','-p',f'config_file:={out}/decision.sim.yaml',
-                    '-p','data_source:=sim','-p',f'own_team:={args.team}','-p',"referee_protocol:='2027'",'-p',f'tree_file:={ROOT}/src/bbt_decide/trees/main.xml']
-                decision=subprocess.Popen(command,stdout=decision_log,stderr=decision_log);phase='test'
+                processes=start_bbt(out/'decision.sim.yaml',args.team,'sim',process_log_dir,
+                    tree_file=ROOT/'src/bbt_decide/trees/main.xml',install_root=install_root(),env=os.environ)
+                phase='test'
             if phase!='test' and frame['time']>args.prep_timeout:raise RuntimeError(f'preparation timeout in {phase}, physical pose {position}')
             if phase=='test':
-                if decision.poll() is not None:raise RuntimeError('production BBT process exited')
+                failed=failed_process(processes)
+                if failed is not None:raise RuntimeError(f'production BBT {failed[0]} exited with {failed[1]}\n' + read_process_logs(processes))
                 if frame['time']-case['test_start_s']>args.test_timeout:raise RuntimeError('production BBT crossing/continuation timeout')
             if match.tick%POLICY_INTERVAL==0:
                 obs=match.observation(args.team,[7]);robot=next(r for r in obs['robots'] if int(r['slot'])==7)
@@ -396,10 +399,7 @@ def run_one(args,index,direction):
     except Exception as exc:error=''.join(traceback.format_exception(exc)).strip()
     finally:
         preparation.cancel()
-        if decision is not None and decision.poll() is None:
-            decision.terminate()
-            try:decision.wait(timeout=4)
-            except subprocess.TimeoutExpired:decision.kill();decision.wait()
+        stop_bbt(processes)
         with bridge.lock:
             bridge.goal=bridge.pending_goal=None
             future=bridge.route_future
@@ -407,7 +407,7 @@ def run_one(args,index,direction):
         stop_pub.publish(Twist());executor.wake();executor.shutdown();spin.join(timeout=3)
         case.update(serial_rx=dict(serial.rx_count),serial_tx=dict(serial.tx_count),ros_rx=dict(bridge.rx_count),bad_commands=serial.bad_commands,
             final_time_s=frame['time'],error=error,goal_events=bridge.goal_events,route_events=bridge.route_events,trace_count=len(bridge.trace_events))
-        rec.close();trajectory.close();interfaces.close();decision_log.close();match.close();serial.close();node.destroy_node();rclpy.shutdown()
+        rec.close();trajectory.close();interfaces.close();match.close();serial.close();node.destroy_node();rclpy.shutdown()
         (out/'case.json').write_text(json.dumps(case,indent=2,ensure_ascii=False))
     try:
         if error:raise AssertionError(error)

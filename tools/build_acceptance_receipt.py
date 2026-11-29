@@ -15,6 +15,8 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 
+from bbt_processes import NODE_NAMES
+
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = ('rm2027_interfaces', 'ros2_libxr', 'bbt_decide')
 SCHEMA = 'bbt-local-build-receipt-v1'
@@ -63,7 +65,8 @@ def install_snapshot(install):
                     files[rel] = {'link': os.readlink(path), 'sha256': digest(target)}
             elif path.is_file():
                 files[rel] = {'sha256': digest(path), 'executable': bool(path.stat().st_mode & 0o111)}
-    for name in ('bbt_decide/lib/bbt_decide/bbt_decide_node', 'ros2_libxr/lib/ros2_libxr/ros2_libxr_node'):
+    executables = tuple(f'bbt_decide/lib/bbt_decide/{name}' for name in NODE_NAMES) + ('ros2_libxr/lib/ros2_libxr/ros2_libxr_node',)
+    for name in executables:
         if name not in files:
             raise ValueError(f'Missing executable: {name}')
     return files
