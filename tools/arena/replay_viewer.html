@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BBT 六洞实录</title>
+<style>
+:root{color-scheme:dark;--bg:#101819;--card:#192325;--line:#334447;--text:#eff5ed;--dim:#a7b7b7;--gold:#f5cf7b;--cyan:#8de0d1;--red:#eb8c89;--blue:#90bbf5}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}button,select,input{font:inherit}button,select{border:1px solid var(--line);background:#223234;color:var(--text);border-radius:7px;padding:8px 12px}button,a,select{cursor:pointer}button:hover{border-color:var(--cyan)}button.primary{background:var(--cyan);color:#102d28;border-color:var(--cyan);font-weight:700}a{color:var(--cyan)}header{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:22px 30px 15px;border-bottom:1px solid var(--line)}h1{font-size:23px;margin:0;letter-spacing:.03em}header p{margin:4px 0 0;color:var(--dim);font-size:12px}.eyebrow{color:var(--cyan);font-size:11px;letter-spacing:.12em;margin-bottom:4px}.badge{border:1px solid var(--line);border-radius:20px;padding:6px 12px;font-size:12px;color:var(--dim);white-space:nowrap}.badge.pass{color:var(--cyan);border-color:#42675b}.badge.fail{color:var(--red);border-color:#744848}main{padding:20px 30px 28px;max-width:1700px;margin:auto}.toolbar{display:flex;gap:12px;align-items:center;margin-bottom:16px;flex-wrap:wrap}.toolbar select{min-width:290px}.toolbar .grow{flex:1}.grid{display:grid;grid-template-columns:minmax(0,1.9fr) minmax(300px,1fr);gap:16px}.panel{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden}.panel-title{padding:12px 16px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;gap:8px;color:var(--dim);font-size:12px}.panel-title strong{color:var(--text);font-size:13px}canvas{display:block;width:100%}.full{height:450px}.inset{height:292px}.stats{display:grid;grid-template-columns:1fr 1fr;gap:0;padding:4px 16px 14px}.stat{padding:11px 0;border-bottom:1px solid var(--line)}.stat span{display:block;color:var(--dim);font-size:11px}.stat strong{display:block;font-size:17px;font-variant-numeric:tabular-nums;font-weight:550}.stat.wide{grid-column:1 / -1}.fold-line{display:flex;gap:12px;align-items:center;margin-top:6px}.meter{height:7px;flex:1;border-radius:5px;background:#0d1719;overflow:hidden}.meter i{height:100%;display:block;background:var(--gold);width:0}.fold-line b{font-size:12px;min-width:38px;text-align:right}.controls{padding:16px;display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:16px}.scrub{flex:1;min-width:160px;accent-color:var(--cyan)}#clock{font-variant-numeric:tabular-nums;min-width:130px;color:var(--text)}.controls select{padding:8px}.timeline{margin-top:14px;display:flex;height:8px;border-radius:4px;overflow:hidden;background:var(--line)}.timeline button{border:0;border-radius:0;padding:0;min-width:2px;height:8px}.legend{display:flex;gap:16px;color:var(--dim);font-size:11px;margin-top:11px;flex-wrap:wrap}.legend span:before{content:"";display:inline-block;width:14px;height:3px;margin:0 6px 3px 0;background:var(--cyan)}.legend .prep:before{background:#88999d}.legend .roof:before{background:var(--gold)}.legend .goal:before{background:#bea0f2}.legend .wall:before{background:#718389}#note{color:var(--dim);font-size:12px;margin:14px 0 0}#error{display:none;color:var(--red);border:1px solid #744848;padding:14px;border-radius:8px;margin-bottom:16px}.details{margin-top:16px;padding:15px 16px;color:var(--dim);font-size:12px}.details summary{cursor:pointer;color:var(--text)}.details pre{max-height:260px;overflow:auto;font:11px/1.6 ui-monospace,monospace;white-space:pre-wrap;word-break:break-word}.helper{font-size:11px;color:var(--dim)}@media(max-width:1000px){header,main{padding-left:16px;padding-right:16px}.grid{grid-template-columns:1fr}.full{height:380px}.inset{height:260px}.right{display:grid;grid-template-columns:1fr 1fr}.right .panel-title{grid-column:1 / -1}.stats{padding-top:10px}.toolbar select{min-width:230px}}@media(max-width:620px){header{align-items:flex-start}h1{font-size:20px}header .badge{display:none}.right{display:block}.toolbar select{width:100%}.toolbar .grow{display:none}.full{height:290px}.controls{gap:8px}.scrub{order:5;flex-basis:100%}}
+</style>
+<header><div><div class="eyebrow">PRODUCTION FALLBACK / PHYSICAL REPLAY</div><h1>BBT 六洞实录</h1><p>真实物理采样 · 入口对正 → 折叠 → 中心 → 出口 → 展开 → 后续导航</p></div><span id="suiteBadge" class="badge">正在读取记录</span></header>
+<main>
+<div id="error" role="alert"></div>
+<div class="toolbar"><select id="caseSelect" aria-label="选择洞口实录"></select><span id="resultBadge" class="badge">—</span><span class="grow"></span><button id="testStart">跳到 BBT 接管</button><a id="download" href="#" download="replay.json">下载原始 3D 回放 ↗</a></div>
+<div class="grid">
+<section class="panel"><div class="panel-title"><strong>全场轨迹</strong><span>裁判 / map 坐标 · 米</span></div><canvas id="full" class="full" aria-label="全场真实采样轨迹"></canvas></section>
+<section class="panel right"><div class="panel-title"><strong id="tunnelTitle">洞口近景</strong><span id="footprintLabel">参考车宽</span></div><canvas id="inset" class="inset" aria-label="洞口真实采样轨迹近景"></canvas><div class="stats">
+<div class="stat"><span>BBT 过洞阶段</span><strong id="phase">—</strong></div><div class="stat"><span>区域记账</span><strong id="region">—</strong></div><div class="stat"><span>固定目标点</span><strong id="target">—</strong></div><div class="stat"><span>实际速度</span><strong id="speed">—</strong></div><div class="stat wide"><span>物理折叠进度 · 0% 展开 / 100% 折叠</span><div class="fold-line"><div class="meter"><i id="foldBar"></i></div><b id="foldText">—</b></div></div>
+</div></section>
+</div>
+<div class="controls panel"><button id="play" class="primary">播放</button><button id="back" aria-label="上一采样">−1 帧</button><button id="forward" aria-label="下一采样">+1 帧</button><span id="clock">0.00 / 0.00 s</span><input id="scrub" class="scrub" type="range" min="0" max="0" value="0" step="1" aria-label="时间轴"><select id="rate" aria-label="播放倍速"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select></div>
+<div id="timeline" class="timeline" title="点击阶段跳转"></div>
+<div class="legend"><span class="prep">物理准备路线</span><span>BBT 接管轨迹</span><span class="roof">待穿洞顶 / 入口与出口</span><span class="goal">当前 ROS 导航目标</span><span class="wall">录制地图障碍</span></div>
+<p id="note">只显示原始 trajectory.jsonl 的离散物理采样，不插值、不推演运动。全场和近景均取自同一份记录。</p>
+<details class="panel details"><summary>验收结果与当前原始采样</summary><pre id="raw"></pre></details>
+<p class="helper">空格播放 / 暂停，← / → 逐帧。车心来自物理采样，矩形为洞轴参考轮廓，不表示实测朝向。下载的 replay.json 可导入 Arena 原有 3D 回放器。地图几何取自本次录制。</p>
+</main>
+<script>
+'use strict';
+const $=id=>document.getElementById(id), phaseNames=['普通导航','下发入口','等待入口','下发折叠','等待折叠','下发出口','等待出口','下发展开','等待展开','下发中心','等待中心'];
+const regionNames=['己方低区','己方高区','中区','敌方低区','敌方高区'];
+const colors={bg:'#192325',grid:'#2c3c3e',dim:'#a7b7b7',wall:'#55666a',roof:'#f5cf7b',line:'#8de0d1',prep:'#88999d',goal:'#bea0f2',red:'#eb8c89',blue:'#90bbf5'};
+let data=null, rows=[], current=0, playing=false, lastTick=0, playTime=0, loadToken=0;
+const f=(x,n=2)=>Number.isFinite(x)?x.toFixed(n):'—';
+function error(message){$('error').textContent=message;$('error').style.display=message?'block':'none'}
+async function json(url){const res=await fetch(url);if(!res.ok)throw new Error((await res.json()).error||'无法读取实录');return res.json()}
+function stop(){playing=false;$('play').textContent='播放'}
+function indexAt(t){let lo=0,hi=rows.length-1;while(lo<hi){const mid=Math.ceil((lo+hi)/2);if(rows[mid].time<=t)lo=mid;else hi=mid-1}return lo}
+function testIndex(){const i=rows.findIndex(r=>r.phase==='test'&&r.time>=(data?.case.test_start_s??0));return i<0?0:i}
+function seek(index){if(!rows.length)return;current=Math.max(0,Math.min(rows.length-1,Number(index)));playTime=rows[current].time;render()}
+function drawPath(ctx,points,project,{stroke,fill,width=1.2,closed=true,dash=[]}={}){if(!points||!points.length)return;ctx.beginPath();points.forEach((p,i)=>{const q=project(p);if(i)ctx.lineTo(...q);else ctx.moveTo(...q)});if(closed)ctx.closePath();ctx.setLineDash(dash);ctx.lineWidth=width;if(fill){ctx.fillStyle=fill;ctx.fill()}if(stroke){ctx.strokeStyle=stroke;ctx.stroke()}ctx.setLineDash([])}
+function obstaclePolygon(o){if(Array.isArray(o.polygon))return o.polygon;const x=Number(o.x),y=Number(o.y),w=Number(o.w),h=Number(o.h);if(![x,y,w,h].every(Number.isFinite))return null;const a=o.rotation||0,c=Math.cos(a),s=Math.sin(a),cx=x+w/2,cy=y+h/2;return [[-w/2,-h/2],[w/2,-h/2],[w/2,h/2],[-w/2,h/2]].map(([u,v])=>[cx+c*u-s*v,cy+s*u+c*v])}
+function field(poly){return poly&&poly.map(([x,y])=>[x,data.arena.height-y])}
+function boundsInset(){const c=data.case,points=[c.entry,c.exit,c.center].filter(Boolean),pad=1.35;return [Math.min(...points.map(p=>p[0]))-pad,Math.min(...points.map(p=>p[1]))-pad,Math.max(...points.map(p=>p[0]))+pad,Math.max(...points.map(p=>p[1]))+pad]}
+function surface(canvas,bounds){const dpr=devicePixelRatio||1,w=canvas.clientWidth,h=canvas.clientHeight;if(canvas.width!==Math.round(w*dpr)||canvas.height!==Math.round(h*dpr)){canvas.width=Math.round(w*dpr);canvas.height=Math.round(h*dpr)}const ctx=canvas.getContext('2d');ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,w,h);const pad=28,scale=Math.min((w-pad*2)/(bounds[2]-bounds[0]),(h-pad*2)/(bounds[3]-bounds[1])),ox=(w-scale*(bounds[2]-bounds[0]))/2,oy=(h-scale*(bounds[3]-bounds[1]))/2;const p=([x,y])=>[ox+(x-bounds[0])*scale,h-oy-(y-bounds[1])*scale];ctx.fillStyle=colors.bg;ctx.fillRect(0,0,w,h);return {ctx,p,scale,w,h,bounds}}
+function label(ctx,text,pos,color='#c8d5d0',align='left'){ctx.font='11px system-ui';ctx.textAlign=align;ctx.fillStyle=color;ctx.fillText(text,...pos)}
+function marker(s,point,text,color){if(!point)return;const {ctx,p}=s,q=p(point);ctx.beginPath();ctx.arc(...q,4,0,Math.PI*2);ctx.strokeStyle=color;ctx.lineWidth=1.7;ctx.stroke();label(ctx,text,[q[0]+7,q[1]-7],color)}
+function drawMap(s,local){const {ctx,p,bounds,w,h}=s;const arena=data.arena;
+ctx.save();const a=p([bounds[0],bounds[1]]),b=p([bounds[2],bounds[3]]);ctx.beginPath();ctx.rect(a[0],b[1],b[0]-a[0],a[1]-b[1]);ctx.clip();
+for(const t of arena.terrain||[]){const poly=field(obstaclePolygon(t));const color=t.kind==='bumps'?'#665536':t.kind==='ramp'?'#354845':'#283a39';drawPath(ctx,poly,p,{fill:color,stroke:'#43524e',width:.5})}
+for(const paint of (arena.field_geometry||{}).paint||[])drawPath(ctx,field(paint.points),p,{stroke:paint.team==='red'?'#6d4c4b':'#405b76',width:.8,closed:paint.closed});
+for(const o of arena.obstacles||[]){const roof=String(o.id||'').endsWith('_tunnel_roof');drawPath(ctx,field(obstaclePolygon(o)),p,{fill:roof?'#7d653e44':colors.wall,stroke:roof?'#9c8357':'#718389',width:.65})}
+ctx.restore();
+const gridStep=local?1:2;for(let x=Math.ceil(bounds[0]/gridStep)*gridStep;x<=bounds[2];x+=gridStep){drawPath(ctx,[[x,bounds[1]],[x,bounds[3]]],p,{stroke:colors.grid,width:.5,closed:false});const q=p([x,bounds[1]]);label(ctx,String(x),[q[0],q[1]+17],colors.dim,'center')}
+for(let y=Math.ceil(bounds[1]/gridStep)*gridStep;y<=bounds[3];y+=gridStep){drawPath(ctx,[[bounds[0],y],[bounds[2],y]],p,{stroke:colors.grid,width:.5,closed:false});const q=p([bounds[0],y]);label(ctx,String(y),[q[0]-7,q[1]+3],colors.dim,'right')}
+drawPath(ctx,[[0,0],[arena.width,0],[arena.width,arena.height],[0,arena.height]],p,{stroke:'#95aaa0',width:1.3});
+const roof=data.case.roof;if(roof){const {centre:c,axis:u,lateral:v,half_axis:a,half_width:b}=roof;const poly=[[-a,-b],[a,-b],[a,b],[-a,b]].map(([i,j])=>[c[0]+u[0]*i+v[0]*j,c[1]+u[1]*i+v[1]*j]);drawPath(ctx,poly,p,{fill:'#f5cf7b26',stroke:colors.roof,width:1.5})}
+drawPath(ctx,[data.case.entry,data.case.center,data.case.exit].filter(Boolean),p,{stroke:colors.roof,width:1,dash:[4,4],closed:false});
+marker(s,data.case.entry,'入口',colors.roof);marker(s,data.case.exit,'出口',colors.roof);if(local)marker(s,data.case.center,'中心',colors.roof);
+if(!local)marker(s,data.case.target_xy,`目标 #${data.case.target_id}`,colors.goal);
+}
+function drawTrajectory(s){const {ctx,p,scale}=s,start=data.case.test_start_s??Infinity,row=rows[current];
+// Draw every recorded segment with its actual preparation / BBT ownership.
+let points=[rows[0].position],test=rows[0].time>=start;
+for(let i=1;i<=current;i++){const next=rows[i],nextTest=next.time>=start;if(nextTest!==test){drawPath(ctx,points,p,{stroke:test?colors.line:colors.prep,width:2.1,closed:false});points=[rows[i-1].position];test=nextTest}points.push(next.position)}
+drawPath(ctx,points,p,{stroke:test?colors.line:colors.prep,width:2.1,closed:false});
+if(row.goal){const q=p(row.goal);ctx.strokeStyle=colors.goal;ctx.lineWidth=1.5;ctx.beginPath();ctx.moveTo(q[0]-6,q[1]);ctx.lineTo(q[0]+6,q[1]);ctx.moveTo(q[0],q[1]-6);ctx.lineTo(q[0],q[1]+6);ctx.stroke();drawPath(ctx,[row.position,row.goal],p,{stroke:'#bea0f277',width:1,dash:[3,5],closed:false})}
+const roof=data.case.roof,axis=roof?.axis||[1,0],side=[-axis[1],axis[0]],hw=(data.case.vehicle_width_m||.586)/2,hl=.3;
+// The trace has no yaw field: the rectangle is an axis-aligned footprint guide,
+// not a claimed measured heading. Its centre is the exact physical sample.
+const footprint=[[-hl,-hw],[hl,-hw],[hl,hw],[-hl,hw]].map(([u,v])=>[row.position[0]+axis[0]*u+side[0]*v,row.position[1]+axis[1]*u+side[1]*v]);
+drawPath(ctx,footprint,p,{fill:data.case.team==='blue'?colors.blue:colors.red,stroke:'#f4f5e9',width:1});
+const q=p(row.position);ctx.beginPath();ctx.arc(...q,Math.max(2,Math.min(4,.04*scale)),0,Math.PI*2);ctx.fillStyle='#112021';ctx.fill();
+}
+function render(){if(!data||!rows.length)return;const row=rows[current],trace=row.trace;const full=surface($('full'),[0,0,data.arena.width,data.arena.height]),inset=surface($('inset'),boundsInset());drawMap(full,false);drawTrajectory(full);drawMap(inset,true);drawTrajectory(inset);
+$('scrub').value=current;$('clock').textContent=`${f(row.time)} / ${f(rows.at(-1).time)} s`;
+$('phase').textContent=row.phase==='test'?(trace?phaseNames[trace.phase]??`阶段 ${trace.phase}`:'等待 BBT 状态'):'物理准备';
+$('region').textContent=trace?(regionNames[trace.current_region]??String(trace.current_region)):'—';$('target').textContent=trace?`#${trace.target_point}`:'—';$('speed').textContent=`${f(row.speed)} m/s`;
+const progress=Math.max(0,Math.min(1,row.transform_progress||0));$('foldBar').style.width=`${progress*100}%`;$('foldText').textContent=`${(progress*100).toFixed(0)}%`;
+$('raw').textContent=JSON.stringify({validation:data.validation,sample:row},null,2);
+}
+function buildTimeline(){const target=$('timeline');target.replaceChildren();let begin=0;const key=r=>r.phase==='test'?`test:${r.trace?.phase??'wait'}`:r.phase;for(let i=1;i<=rows.length;i++){if(i<rows.length&&key(rows[i])===key(rows[begin]))continue;const start=begin,end=i-1,r=rows[start],btn=document.createElement('button');btn.style.flexGrow=String(i-start);btn.style.background=r.phase==='test'?([4,3].includes(r.trace?.phase)?colors.roof:colors.line):colors.prep;btn.title=`${f(r.time)} s · ${r.phase==='test'?(phaseNames[r.trace?.phase]||'等待 BBT'):r.phase}`;btn.setAttribute('aria-label',btn.title);btn.onclick=()=>{stop();seek(start)};target.append(btn);begin=i}}
+async function loadCase(caseId){const token=++loadToken;stop();error('');$('caseSelect').disabled=true;try{const result=await json('/api/case?case='+encodeURIComponent(caseId));if(token!==loadToken)return;data=result;rows=result.trajectory;current=0;$('scrub').max=rows.length-1;$('download').href=data.replay_url;$('tunnelTitle').textContent=`${data.case.tunnel_name} · ${data.case.direction==='reverse'?'反向':'正向'}近景`;
+$('footprintLabel').textContent=`参考车宽 ${f(data.case.vehicle_width_m||.592,3)} m`;const passed=data.validation.passed;$('resultBadge').className='badge '+(passed===true?'pass':passed===false?'fail':'');$('resultBadge').textContent=passed===true?'验收通过':passed===false?'验收未通过':'等待验收';buildTimeline();seek(testIndex());history.replaceState(null,'','#'+encodeURIComponent(caseId));
+}catch(e){error(e.message)}finally{if(token===loadToken)$('caseSelect').disabled=false}}
+$('caseSelect').onchange=e=>loadCase(e.target.value);$('scrub').oninput=e=>{stop();seek(e.target.value)};$('back').onclick=()=>{stop();seek(current-1)};$('forward').onclick=()=>{stop();seek(current+1)};$('testStart').onclick=()=>{stop();seek(testIndex())};$('play').onclick=()=>{if(!rows.length)return;if(current===rows.length-1)seek(0);playing=!playing;$('play').textContent=playing?'暂停':'播放';lastTick=0};
+document.addEventListener('keydown',e=>{if(['SELECT','INPUT','BUTTON'].includes(e.target.tagName))return;if(e.code==='Space'){e.preventDefault();$('play').click()}else if(e.code==='ArrowLeft'){e.preventDefault();$('back').click()}else if(e.code==='ArrowRight'){e.preventDefault();$('forward').click()}});
+function tick(t){if(playing&&rows.length){if(lastTick)playTime+=Math.min(.2,(t-lastTick)/1000)*Number($('rate').value);const next=indexAt(playTime);if(next!==current){current=next;render()}if(playTime>=rows.at(-1).time)stop()}lastTick=t;requestAnimationFrame(tick)}
+window.addEventListener('resize',render);requestAnimationFrame(tick);
+(async()=>{try{const list=await json('/api/cases'),cases=list.cases;$('suiteBadge').textContent=`${list.suite} · ${cases.filter(c=>c.passed===true).length} / ${cases.length} 通过`;if(!cases.length)throw new Error('此目录暂无完整 case.json、trajectory.jsonl 和 replay.json。请等待仿真记录完成后刷新。');for(const item of cases){const option=document.createElement('option');option.value=item.id;option.textContent=`${item.passed===true?'✓':item.passed===false?'×':'·'} ${item.tunnel} · ${item.direction==='reverse'?'反向':'正向'} · ${item.team==='blue'?'蓝方':'红方'}`;$('caseSelect').append(option)}const initial=decodeURIComponent(location.hash.slice(1)),selected=cases.find(c=>c.id===initial)?.id||cases[0].id;$('caseSelect').value=selected;await loadCase(selected)}catch(e){error(e.message)}})();
+</script>
+</html>

@@ -3,7 +3,7 @@
 <package format="3">
   <name>bbt_decide</name>
   <version>0.1.0</version>
-  <description>BBT 哨兵保底决策树：纯规则（无 RL），手填点表，几何过洞（折叠云台），只接导航/电控/裁判接口</description>
+  <description>BBT 哨兵保底规则决策与独立导航执行器：手填点表、几何过洞和裁判接口</description>
   <maintainer email="dev@example.com">sentry</maintainer>
   <license>MIT</license>
 
@@ -13,9 +13,13 @@
   <depend>std_msgs</depend>
   <depend>geometry_msgs</depend>
   <depend>nav_msgs</depend>
+  <depend>nav2_msgs</depend>
+  <depend>rclcpp_action</depend>
   <depend>rm2027_interfaces</depend>
   <depend>yaml-cpp</depend>
   <depend>ament_index_cpp</depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
 
   <test_depend>ament_cmake_gtest</test_depend>
 
