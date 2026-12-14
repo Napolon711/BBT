@@ -56,7 +56,8 @@ if(BUILD_TESTING)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   add_test(NAME bridge_integration_test COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/test/bridge_integration_test.py $<TARGET_FILE:ros2_libxr_node>)
-  set_tests_properties(bridge_integration_test PROPERTIES TIMEOUT 20)
+  set_tests_properties(bridge_integration_test PROPERTIES TIMEOUT 20
+    ENVIRONMENT "ROS_DOMAIN_ID=191;ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST")
   add_test(NAME autoaim_bridge_test COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/test/autoaim_bridge_test.py $<TARGET_FILE:autoaim_bridge_node>)
   set_tests_properties(autoaim_bridge_test PROPERTIES TIMEOUT 20

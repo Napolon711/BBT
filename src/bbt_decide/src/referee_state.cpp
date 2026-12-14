@@ -1,5 +1,7 @@
 #include "bbt_decide/referee_executor.hpp"
 
+#include <cmath>
+
 namespace bbt_decide
 {
 
@@ -147,8 +149,11 @@ RefereeExecutor::State RefereeExecutor::project_state(const Summary& summary) co
     }
   }
 
-  // 在任何红蓝变换之前按原始官方坐标 (0,0) 判定是否存在操作手目标
-  state.has_operator_target = summary.map_target_x != 0.0f || summary.map_target_y != 0.0f;
+  // 在任何红蓝变换之前按原始官方坐标 (0,0) 与有限性判定是否存在操作手目标
+  const bool op_finite =
+      std::isfinite(summary.map_target_x) && std::isfinite(summary.map_target_y);
+  state.has_operator_target =
+      op_finite && (summary.map_target_x != 0.0f || summary.map_target_y != 0.0f);
   if (state.has_operator_target)
   {
     state.operator_target_x = flip_coords ? 28.0f - summary.map_target_x : summary.map_target_x;

@@ -90,7 +90,7 @@ std::size_t EncodeSharedTopic(std::uint32_t topic_crc32, const void * payload,
   }
   dst[14] = kStVersion;
   dst[15] = Crc8(dst, 15);
-  if (payload_len > 0)
+  if (payload_len > 0 && payload != nullptr)
   {
     std::memcpy(&dst[kStHeaderSize], payload, payload_len);
   }
@@ -207,6 +207,9 @@ void SharedTopicParser::parse()
     {
       handler_(frame);
     }
+    ++frames_ok_;
+    if (len_ < total) return;
+    bytes_consumed_ += total;
     std::memmove(buf_, buf_ + total, len_ - total);
     len_ -= total;
   }

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""离线拟合官方图 -> Nav2 map 相似变换，并写入 maps.yaml（BBT 版）。
+"""离线拟合 Nav2 map -> 官方图(decision) 相似变换，并写入 maps.yaml（BBT 版）。
 
-规则依据 docs/decision-logic.md 第 4 节、15.1 节：
-- 使用官方图与实地 map 图上的洞中心对应点求解：
-    p_map = scale * R(rotation_deg) * p_official + translation
+规则依据 docs/decision-logic.md 第 4 节、15.1 节（与 27BT_UC 同方向）：
+- 使用实地 map 图与官方图上的洞中心对应点求解：
+    p_official = scale * R(rotation_deg) * p_map + translation
 - 红蓝两局共用同一份变换（本工具无 --team 参数）。
 - 验收阈值：点残差 <= 0.05 m，留一残差（>=3 点时）<= 0.10 m；超限不写入 maps.yaml。
 - 神秘地图（unofficial_mystery）关闭两类标定，不允许写入变换。
@@ -53,8 +53,8 @@ def load_samples_from_profile(maps_yaml: Path, map_type: str) -> list[tuple[str,
         fmap = entry.get("field_map_center_xy")
         if not (isinstance(off, list) and len(off) == 2 and isinstance(fmap, list) and len(fmap) == 2):
             raise ValueError(f"tunnel_center_samples[{idx}] 坐标格式错误")
-        p = (float(off[0]), float(off[1]))
-        q = (float(fmap[0]), float(fmap[1]))
+        p = (float(fmap[0]), float(fmap[1]))
+        q = (float(off[0]), float(off[1]))
         if not all(math.isfinite(v) for v in (*p, *q)):
             raise ValueError(f"tunnel_center_samples[{idx}] 含非有限坐标")
         out.append((name, p, q))
@@ -69,12 +69,12 @@ def load_pairs_from_csv(csv_path: Path, tunnel_centers: dict[str, tuple[float, f
             ox = (row.get("official_x") or row.get("field_x") or "").strip()
             oy = (row.get("official_y") or row.get("field_y") or "").strip()
             if ox and oy:
-                p = (float(ox), float(oy))
+                q = (float(ox), float(oy))
             elif name in tunnel_centers:
-                p = tunnel_centers[name]
+                q = tunnel_centers[name]
             else:
                 raise ValueError(f"标定点 {name or '(无 id)'} 不在过洞表里；请补充 official_x,official_y")
-            q = (float(row["map_x"]), float(row["map_y"]))
+            p = (float(row["map_x"]), float(row["map_y"]))
             if not all(math.isfinite(v) for v in (*p, *q)):
                 raise ValueError(f"标定点 {name or '(无 id)'} 含非有限坐标")
             out.append((name or f"anchor_{len(out) + 1}", p, q))
@@ -84,7 +84,7 @@ def load_pairs_from_csv(csv_path: Path, tunnel_centers: dict[str, tuple[float, f
 def solve(pairs: list[tuple[tuple[float, float], tuple[float, float]]],
           use_scale: bool = False,
           fixed_yaw_deg: float | None = None) -> tuple[float, float, float, float]:
-    """最小二乘求解官方图 -> Nav2 map 相似变换 (theta_rad, scale, tx, ty)。"""
+    """最小二乘求解 Nav2 map -> 官方图(decision) 相似变换 (theta_rad, scale, tx, ty)。"""
     n = len(pairs)
     if n < 1:
         raise ValueError("至少需要 1 对标定点")

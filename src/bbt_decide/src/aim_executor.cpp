@@ -10,15 +10,24 @@ namespace
 constexpr auto retry_period = std::chrono::milliseconds(20);
 }
 
-AimExecutor::AimExecutor(const rclcpp::NodeOptions& options) : Node("bbt_aim_executor", options)
+AimExecutor::AimExecutor(const rclcpp::NodeOptions& options) : Node("aim_executor", options)
 {
   command_pub_ = create_publisher<Command>("/aim_executor/command", aim_qos());
   result_pub_ = create_publisher<Receipt>("/aim_executor/result", aim_qos());
   intent_sub_ = create_subscription<Command>("/aim_executor/intent", aim_qos(),
       [this](Command::ConstSharedPtr command) {
         std::lock_guard<std::mutex> lock(mutex_);
-        // 同一请求的重复投递不能重新打开已完成的重传流程。
-        if (command_ && command_->request_id == command->request_id) return;
+        // 同一请求的重复投递不能重新打开已完成的重传流程；若已上报终态则补发一次回执（对齐 A 与 27BT_UC）。
+        if (command_ && command_->request_id == command->request_id)
+        {
+          if (received_ && reported_)
+          {
+            Receipt receipt;
+            receipt.request_id = command_->request_id;
+            result_pub_->publish(receipt);
+          }
+          return;
+        }
         command_ = *command;
         received_ = false;
         reported_ = false;

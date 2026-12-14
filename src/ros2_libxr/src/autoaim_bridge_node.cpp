@@ -17,8 +17,10 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -35,6 +37,14 @@
 
 namespace
 {
+
+std::uint64_t now_us()
+{
+  return static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
 
 class AutoAimBridgeNode final : public rclcpp::Node
 {
@@ -145,6 +155,7 @@ public:
   {
     stop_.store(true);
     if (rx_thread_.joinable()) rx_thread_.join();
+    std::lock_guard<std::mutex> lock(tx_mtx_);
     if (sock_fd_ >= 0)
     {
       ::close(sock_fd_);
@@ -156,9 +167,8 @@ private:
   void send_udp_topic(std::uint32_t topic_crc, const void * payload, std::size_t len)
   {
     std::uint8_t buf[256];
-    const auto ts_us = static_cast<std::uint64_t>(now().nanoseconds() / 1000LL);
     const std::size_t frame_len =
-        ros2_libxr::EncodeSharedTopic(topic_crc, payload, len, ts_us, buf, sizeof(buf));
+        ros2_libxr::EncodeSharedTopic(topic_crc, payload, len, now_us(), buf, sizeof(buf));
     if (frame_len == 0) return;
 
     std::lock_guard<std::mutex> lock(tx_mtx_);
@@ -166,54 +176,96 @@ private:
     const ssize_t sent = ::sendto(
         sock_fd_, buf, frame_len, 0,
         reinterpret_cast<const sockaddr *>(&peer_addr_), sizeof(peer_addr_));
-    if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
+    if (sent < 0)
     {
-      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
-                           "UDP sendto(%s:%u) failed: %s",
-                           peer_host_.c_str(), ntohs(peer_addr_.sin_port), std::strerror(errno));
+      const int err = errno;
+      if (err != EAGAIN && err != EWOULDBLOCK)
+      {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                             "UDP sendto(%s:%u) failed: %s",
+                             peer_host_.c_str(), ntohs(peer_addr_.sin_port), std::strerror(err));
+      }
     }
   }
 
   void handle_frame(const ros2_libxr::SharedTopicParser::Frame & f)
   {
+    if (!rclcpp::ok()) return;
     if (f.topic_crc32 == crc_aim_receipt_)
     {
-      if (f.payload_len != sizeof(ros2_libxr::AimReceiptWire)) return;
+      if (f.payload_len != sizeof(ros2_libxr::AimReceiptWire))
+      {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                             "Invalid aim_receipt payload_len=%zu (expected %zu)",
+                             f.payload_len, sizeof(ros2_libxr::AimReceiptWire));
+        return;
+      }
       ros2_libxr::AimReceiptWire wire{};
       std::memcpy(&wire, f.payload, sizeof(wire));
       rm2027_interfaces::msg::AimReceipt msg;
       msg.request_id = wire.request_id;
-      receipt_pub_->publish(msg);
+      try
+      {
+        receipt_pub_->publish(msg);
+      }
+      catch (const rclcpp::exceptions::RCLError &)
+      {
+      }
       return;
     }
 
     if (f.topic_crc32 == crc_aim_targets_)
     {
-      if (f.payload_len != sizeof(ros2_libxr::AimTargetsWire)) return;
+      if (f.payload_len != sizeof(ros2_libxr::AimTargetsWire))
+      {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                             "Invalid aim_targets payload_len=%zu (expected %zu)",
+                             f.payload_len, sizeof(ros2_libxr::AimTargetsWire));
+        return;
+      }
       ros2_libxr::AimTargetsWire wire{};
       std::memcpy(&wire, f.payload, sizeof(wire));
-      if (wire.count > 5) return;
+      if (wire.count > 5)
+      {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                             "Invalid aim_targets count=%u (>5)", static_cast<unsigned>(wire.count));
+        return;
+      }
 
       std_msgs::msg::Float64MultiArray msg;
       const std::size_t n = wire.count;
       msg.data.reserve(2 + n * 5);
       msg.data.push_back(static_cast<double>(n));
+      constexpr std::uint64_t kMaxExactDoubleInt = (1ULL << 53);
       for (std::size_t i = 0; i < n; ++i)
       {
         const auto & item = wire.targets[i];
         const bool ok = std::isfinite(item.distance_m) && item.distance_m >= 0.0f &&
                         std::isfinite(item.bearing_gimbal);
+        const std::uint64_t stamp_clamped = std::min(item.stamp_us, kMaxExactDoubleInt);
         msg.data.push_back(static_cast<double>(item.id));
         msg.data.push_back((item.tracking != 0 && ok) ? 1.0 : 0.0);
         msg.data.push_back(ok ? static_cast<double>(item.distance_m) : 0.0);
         msg.data.push_back(ok ? static_cast<double>(item.bearing_gimbal) : 0.0);
-        msg.data.push_back(static_cast<double>(item.stamp_us));
+        msg.data.push_back(static_cast<double>(stamp_clamped));
       }
-      // 末尾附带当前云台绝对偏航角 gimbal_yaw（未知/非有限时保留 NaN）
-      msg.data.push_back(static_cast<double>(wire.gimbal_yaw));
-      targets_pub_->publish(msg);
+      // 末尾附带当前云台绝对偏航角 gimbal_yaw（未知/非有限时统一为 NaN）
+      msg.data.push_back(std::isfinite(wire.gimbal_yaw)
+                             ? static_cast<double>(wire.gimbal_yaw)
+                             : std::numeric_limits<double>::quiet_NaN());
+      try
+      {
+        targets_pub_->publish(msg);
+      }
+      catch (const rclcpp::exceptions::RCLError &)
+      {
+      }
       return;
     }
+
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                         "Ignored unknown UDP SharedTopic crc=0x%08x len=%zu",
+                         f.topic_crc32, f.payload_len);
   }
 
   void rx_loop()
@@ -224,22 +276,53 @@ private:
     });
 
     std::uint8_t buf[2048];
-    while (!stop_.load())
+    std::uint64_t last_bad_frames = 0;
+    while (!stop_.load() && rclcpp::ok())
     {
       pollfd pfd{};
       pfd.fd = sock_fd_;
       pfd.events = POLLIN;
       const int rc = ::poll(&pfd, 1, 50);
-      if (rc <= 0 || (pfd.revents & POLLIN) == 0) continue;
+      if (rc < 0)
+      {
+        const int err = errno;
+        if (err == EINTR) continue;
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                             "UDP poll() failed: %s", std::strerror(err));
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        continue;
+      }
+      if (rc == 0) continue;
+      if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
+      {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                             "UDP socket poll error revents=0x%x",
+                             static_cast<unsigned>(pfd.revents));
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        continue;
+      }
+      if ((pfd.revents & POLLIN) == 0) continue;
 
-      while (!stop_.load())
+      while (!stop_.load() && rclcpp::ok())
       {
         const ssize_t n = ::recv(sock_fd_, buf, sizeof(buf), 0);
-        if (n < 0) break;
+        if (n < 0)
+        {
+          if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
+          break;
+        }
         if (n == 0) break;
         // 每个 UDP 数据报独立成帧，重置缓冲防止坏包污染下一报
         parser.reset();
         parser.push(buf, static_cast<std::size_t>(n));
+        if (parser.frames_bad() > last_bad_frames)
+        {
+          last_bad_frames = parser.frames_bad();
+          RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                               "UDP SharedTopic malformed frames=%llu dropped_bytes=%llu",
+                               static_cast<unsigned long long>(parser.frames_bad()),
+                               static_cast<unsigned long long>(parser.bytes_dropped()));
+        }
       }
     }
   }
@@ -272,6 +355,7 @@ int main(int argc, char ** argv)
   {
     auto node = std::make_shared<AutoAimBridgeNode>();
     rclcpp::spin(node);
+    node.reset();
   }
   catch (const std::exception & e)
   {

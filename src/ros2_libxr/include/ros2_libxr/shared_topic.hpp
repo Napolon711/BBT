@@ -54,8 +54,10 @@ public:
   void push(const std::uint8_t * data, std::size_t len);
   void reset() { len_ = 0; }
 
+  std::uint64_t frames_ok() const { return frames_ok_; }
   std::uint64_t frames_bad() const { return frames_bad_; }
   std::uint64_t bytes_dropped() const { return bytes_dropped_; }
+  std::uint64_t bytes_consumed() const { return bytes_consumed_; }
 
 private:
   void parse();
@@ -64,8 +66,10 @@ private:
   std::size_t cap_{0};
   std::size_t len_{0};
   Handler handler_;
+  std::uint64_t frames_ok_{0};
   std::uint64_t frames_bad_{0};
   std::uint64_t bytes_dropped_{0};
+  std::uint64_t bytes_consumed_{0};
 };
 
 }  // namespace ros2_libxr

@@ -63,7 +63,7 @@ public:
   using ThroughPosesGoalHandle = rclcpp_action::ClientGoalHandle<ThroughPosesAction>;
   using Clock = std::chrono::steady_clock;
 
-  NavigationExecutorNode() : Node("bbt_navigation_executor")
+  NavigationExecutorNode() : Node("navigation_executor")
   {
     const double hz = declare_parameter<double>("tick_hz", 20.0);
     if (!std::isfinite(hz) || hz < 1.0 || hz > 200.0)
@@ -90,9 +90,6 @@ public:
     {
       throw std::runtime_error("地图加载失败: " + err);
     }
-    enable_cal_ = profile.enable_official_to_map_calibration;
-    cal_transform_ = profile.transform;
-    cal_rot_deg_ = profile.transform.rotation_deg;
 
     engine_ = std::make_unique<NavigationEngine>(std::move(profile), enable_tunnel, tree_file);
     start_tp_ = Clock::now();
@@ -106,41 +103,36 @@ public:
     // ---- 订阅 ----
     odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
         "/odom", 10, [this](const nav_msgs::msg::Odometry::SharedPtr msg) {
-          if (!msg->header.frame_id.empty() && msg->header.frame_id != "map")
+          // 未标定（enable_official_to_map_calibration=false）或非 map 坐标系：位姿置无效、不发决策位姿。
+          if (msg->header.frame_id != "map")
           {
+            has_odom_ = false;
             return;
           }
           const double x = msg->pose.pose.position.x;
           const double y = msg->pose.pose.position.y;
-          if (!std::isfinite(x) || !std::isfinite(y))
+          const auto official = engine_->map_to_official(Vec2{x, y});
+          if (!official.has_value())
           {
             has_odom_ = false;
             return;
           }
           has_odom_ = true;
           odom_map_ = Vec2{x, y};
-          const Vec2 official = enable_cal_ ? cal_transform_.to_official(odom_map_) : odom_map_;
           nav_msgs::msg::Odometry pose_msg;
           pose_msg.header.stamp = msg->header.stamp;
           pose_msg.header.frame_id = "decision";
-          pose_msg.pose.pose.position.x = official.x;
-          pose_msg.pose.pose.position.y = official.y;
-          if (enable_cal_)
-          {
-            const double half = (-cal_rot_deg_ * kPi / 180.0) / 2.0;
-            const double c = std::cos(half);
-            const double s = std::sin(half);
-            const auto& q = msg->pose.pose.orientation;
-            auto& q_out = pose_msg.pose.pose.orientation;
-            q_out.x = c * q.x - s * q.y;
-            q_out.y = c * q.y + s * q.x;
-            q_out.z = c * q.z + s * q.w;
-            q_out.w = c * q.w - s * q.z;
-          }
-          else
-          {
-            pose_msg.pose.pose.orientation = msg->pose.pose.orientation;
-          }
+          pose_msg.pose.pose.position.x = official->x;
+          pose_msg.pose.pose.position.y = official->y;
+          const double half = (engine_->calibration_rotation_deg() * kPi / 180.0) / 2.0;
+          const double c = std::cos(half);
+          const double s = std::sin(half);
+          const auto& q = msg->pose.pose.orientation;
+          auto& q_out = pose_msg.pose.pose.orientation;
+          q_out.x = c * q.x - s * q.y;
+          q_out.y = c * q.y + s * q.x;
+          q_out.z = c * q.z + s * q.w;
+          q_out.w = c * q.w - s * q.z;
           sentry_pose_pub_->publish(pose_msg);
         });
     ref_state_sub_ = create_subscription<rm2027_interfaces::msg::RefereeState>(
@@ -216,8 +208,7 @@ public:
       try
       {
         finish_goal(active_goal_);
-        for (const auto& g : pending_cancel_goals_) finish_goal(g);
-        if (active_goal_ || !pending_cancel_goals_.empty())
+        if (active_goal_)
         {
           std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
@@ -229,23 +220,16 @@ public:
     }
     active_goal_.reset();
     active_goal_engine_id_ = 0;
-    pending_cancel_goals_.clear();
   }
 
 private:
   void accept_goal(const std::shared_ptr<NavTargetGoalHandle>& goal)
   {
-    if (active_goal_ && active_goal_->is_active())
+    if (active_goal_ && active_goal_->is_active() && active_goal_->is_canceling())
     {
-      if (active_goal_->is_canceling())
-      {
-        active_goal_->canceled(std::make_shared<NavTargetAction::Result>());
-      }
-      else
-      {
-        pending_cancel_goals_.push_back(active_goal_);
-      }
+      active_goal_->canceled(std::make_shared<NavTargetAction::Result>());
     }
+    // 释放旧请求最后一个引用：rclcpp_action 析构契约会立即终结未完成的旧 Goal，不无限期挂起。
     active_goal_.reset();
     active_goal_engine_id_ = 0;
 
@@ -277,24 +261,6 @@ private:
 
   void on_tick()
   {
-    for (auto it = pending_cancel_goals_.begin(); it != pending_cancel_goals_.end();)
-    {
-      const auto& g = *it;
-      if (!g || !g->is_active())
-      {
-        it = pending_cancel_goals_.erase(it);
-      }
-      else if (g->is_canceling())
-      {
-        g->canceled(std::make_shared<NavTargetAction::Result>());
-        it = pending_cancel_goals_.erase(it);
-      }
-      else
-      {
-        ++it;
-      }
-    }
-
     if (active_goal_ && active_goal_->is_canceling())
     {
       engine_->cancel_decision_goal();
@@ -386,10 +352,6 @@ private:
         {
           active_goal_->canceled(std::make_shared<NavTargetAction::Result>());
         }
-        else
-        {
-          pending_cancel_goals_.push_back(active_goal_);
-        }
         active_goal_.reset();
         active_goal_engine_id_ = 0;
       }
@@ -415,6 +377,7 @@ private:
 
   void send_to_pose(const Nav2ToPoseRequest& req)
   {
+    if (!engine_->calibration_enabled()) return;  // 未标定不下发导航目标
     ToPoseAction::Goal goal;
     goal.pose = make_map_pose(req.target_map);
     rclcpp_action::Client<ToPoseAction>::SendGoalOptions opts;
@@ -424,7 +387,12 @@ private:
         if (h) to_pose_client_->async_cancel_goal(h);
         return;
       }
-      if (h) active_to_pose_handle_ = h;
+      if (!h)
+      {
+        RCLCPP_ERROR(get_logger(), "Nav2 拒绝导航目标");
+        return;
+      }
+      active_to_pose_handle_ = h;
     };
     opts.result_callback = [this, gid = req.goal_id](const ToPoseGoalHandle::WrappedResult& res) {
       if (gid == engine_->active_nav2_goal_id())
@@ -441,6 +409,7 @@ private:
 
   void send_through_poses(const Nav2ThroughPosesRequest& req)
   {
+    if (!engine_->calibration_enabled()) return;  // 未标定不下发导航目标
     ThroughPosesAction::Goal goal;
     goal.poses.push_back(make_map_pose(req.center_map));
     goal.poses.push_back(make_map_pose(req.exit_map));
@@ -452,7 +421,12 @@ private:
             if (h) through_poses_client_->async_cancel_goal(h);
             return;
           }
-          if (h) active_through_handle_ = h;
+          if (!h)
+          {
+            RCLCPP_ERROR(get_logger(), "Nav2 拒绝穿洞目标");
+            return;
+          }
+          active_through_handle_ = h;
         };
     opts.result_callback =
         [this, gid = req.goal_id](const ThroughPosesGoalHandle::WrappedResult& res) {
@@ -470,9 +444,6 @@ private:
 
   std::unique_ptr<NavigationEngine> engine_;
   Clock::time_point start_tp_;
-  bool enable_cal_ = false;
-  Similarity cal_transform_;
-  double cal_rot_deg_ = 0.0;
   bool shutdown_started_ = false;
 
   bool has_odom_ = false;
@@ -482,7 +453,7 @@ private:
   bool out_of_combat_ = false;
   bool has_operator_target_ = false;
   Vec2 operator_target_official_;
-  ChassisMode chassis_mode_ = ChassisMode::Rotor;
+  ChassisMode chassis_mode_ = ChassisMode::Unknown;
   FoldState fold_state_ = FoldState::Unknown;
 
   std::optional<uint64_t> nav2_to_pose_succeeded_id_;
@@ -492,7 +463,6 @@ private:
 
   std::shared_ptr<NavTargetGoalHandle> active_goal_;
   uint64_t active_goal_engine_id_ = 0;
-  std::vector<std::shared_ptr<NavTargetGoalHandle>> pending_cancel_goals_;
   ToPoseGoalHandle::SharedPtr active_to_pose_handle_;
   ThroughPosesGoalHandle::SharedPtr active_through_handle_;
 
@@ -543,7 +513,7 @@ int main(int argc, char** argv)
   }
   catch (const std::exception& e)
   {
-    RCLCPP_FATAL(rclcpp::get_logger("bbt_navigation_executor"), "启动/运行失败: %s", e.what());
+    RCLCPP_FATAL(rclcpp::get_logger("navigation_executor"), "启动/运行失败: %s", e.what());
     if (node) node->shutdown();
     rclcpp::shutdown();
     return 1;

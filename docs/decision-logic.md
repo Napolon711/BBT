@@ -231,7 +231,7 @@ A 接收桥提供的 `/referee/summary`，向 D 和 B 发布 `/referee/state`。
 | `has_operator_target`、`operator_target_x/y` | 操作手目标是否存在及己方 decision 坐标 | B 用于人工导航；D 不把坐标当作自主点 ID |
 | 比赛阶段、己方资源、前哨状态、购买资格、脱战状态 | 决策所需裁判业务状态 | D 使用对应业务字段；B 只读比赛和人工任务生命周期所需字段 |
 
-操作手坐标存在性由 A 在红蓝变换前按既有 `(0,0)` 协议判定；变换后的坐标即使为 `(0,0)` 也可有效。`own_team` 是 A/决策部署参数，不选择地图或点表。D 还订阅 B 发布的 `/sentry_pose`，它是本车位姿，不是 A 转发的队友位置，可用于巡逻候选的近点选择。除操作手目标外，保底 D 不需要 A 转发的队友或敌方坐标。
+操作手坐标存在性由 A 在红蓝变换前按既有 `(0,0)` 协议判定；变换后的坐标即使为 `(0,0)` 也可有效。`own_team` 仅提供给 A，不选择地图或点表（D 与 B 均不接收 `own_team`）。D 还订阅 B 发布的 `/sentry_pose`，它是本车位姿，不是 A 转发的队友位置，可用于巡逻候选的近点选择。除操作手目标外，保底 D 不需要 A 转发的队友或敌方坐标。
 
 ### 3.2 A 的裁判请求与桥接
 
@@ -261,7 +261,7 @@ maps:
     calibration:
       enable_red_blue_calibration: true
       enable_official_to_map_calibration: true
-      transform: {scale: 1.0, rotation_deg: 0.0, translation: [0.0, 0.0]}   # 解出的官方图→map 相似变换；没做实地标定时就是不变换
+      transform: {scale: 1.0, rotation_deg: 0.0, translation: [0.0, 0.0]}   # 解出的 Nav2 map→官方图(decision) 相似变换（与 27BT-UC 同方向）；没做实地标定时就是不变换
       tunnel_center_samples: []   # 可选，只是离线标定工具的输入；格式见下
       # tunnel_center_samples 的一条记录：
       #   - tunnel: <洞名>                      # 过洞表里的洞名
@@ -320,7 +320,7 @@ maps:
       mystery: <unofficial mystery map image with point IDs/properties marked>
     calibration:
       enable_red_blue_calibration: false
-      enable_official_to_map_calibration: false
+      enable_official_to_map_calibration: false   # 对齐 27BT_UC nav_to_field.enabled 未标定停车门控；未填表时保持 false，启用该图时改 true + 恒等变换
     resources: <两项开关未知，待定>
     enable_outpost: false
     enable_base_gain: <未知，待定>
@@ -339,13 +339,13 @@ maps:
         direct_region_pairs: <本表可直接导航的 region 对>
 ```
 
-`tunnel_center_samples` 是地图级的可选输入，与六张点表独立，只是离线标定工具的输入。一条记录不可拆开：同一个洞名同时关联官方图与实地 field map 上同一个洞中心。标定在离线工具里做：用它解出官方图坐标系到 Nav2 `map` 系的相似变换（缩放、旋转、平移），写进地图 profile 的 `transform`；B 直接加载这个变换，运行时不拟合，红蓝两局共用同一份。没做实地标定时 `transform` 就是不变换（仿真用这个）。验收阈值沿用 27BT-UC 标定工具的默认值：点残差 0.05 米，留一残差 0.10 米，超限就不生成变换（2026-12-01 用户确认）。`enable_red_blue_calibration` 与样本无关，只控制 A 是否对操作手坐标做红蓝转换。标定不读取点表洞中心坐标，点表选择也不读取标定结果。神秘地图关闭两种标定。
+`tunnel_center_samples` 是地图级的可选输入，与六张点表独立，只是离线标定工具的输入。一条记录不可拆开：同一个洞名同时关联官方图与实地 field map 上同一个洞中心。标定在离线工具里做：用它解出实地 Nav2 `map` 系到官方图坐标系（`decision` 系）的相似变换（缩放、旋转、平移，与 27BT-UC 同方向），写进地图 profile 的 `transform`；B 直接加载这个变换，运行时不拟合，红蓝两局共用同一份。没做实地标定时 `transform` 就是不变换（仿真用这个）。验收阈值沿用 27BT-UC 标定工具的默认值：点残差 0.05 米，留一残差 0.10 米，超限就不生成变换（2026-12-01 用户确认）。`enable_red_blue_calibration` 与样本无关，控制 A 是否按 UC `28×15` 对场地坐标（含操作手坐标及队友/敌方位置）做红蓝转换。标定不读取点表洞中心坐标，点表选择也不读取标定结果。神秘地图关闭红蓝转换，未填表时保持 `enable_official_to_map_calibration=false`（未标定停车），启用时改为 `true` 并填恒等变换。
 
 ### 4.1 需要人工提供的地图与构型输入
 
-运行时显式传入 `map_type` 与 `enable_tunnel`，两者均无默认值。`map_type` 取 `UC`、`UL`、`unofficial_mystery`；`enable_tunnel=true` 选择该地图的过洞表，`false` 选择不过洞表。两项共同选择六张表之一。`own_team: red|blue` 是 A/决策使用的阵营参数，不选择地图或点表。两个标定开关属于地图 profile，不是额外运行时选择参数；本方案固定 UC/UL 为开启、神秘地图为关闭。每个 profile 的 `resources` 两项、`enable_outpost`、`enable_base_gain`、`enable_fortress_gain` 也属于地图配置。没有单独的起伏开关：洞和起伏由点表自己写，表里写了什么就走什么。
+运行时显式传入 `map_type` 与 `enable_tunnel`，两者均无默认值。`map_type` 取 `UC`、`UL`、`unofficial_mystery`；`enable_tunnel=true` 选择该地图的过洞表，`false` 选择不过洞表。两项共同选择六张表之一。`own_team: red|blue` 是仅提供给 A 的阵营参数，不选择地图或点表（D 与 B 均不接收 `own_team`）。两个标定开关属于地图 profile，不是额外运行时选择参数；本方案固定 UC/UL 开启两项标定，神秘地图关闭红蓝转换，官方图到 map 标定开关未填表时保持 `false`（未标定停车），启用时改为 `true` 并填恒等变换。每个 profile 的 `resources` 两项、`enable_outpost`、`enable_base_gain`、`enable_fortress_gain` 也属于地图配置。没有单独的起伏开关：洞和起伏由点表自己写，表里写了什么就走什么。
 
-`map_type` 与 `enable_tunnel` 必须以相同值提供给 D 和 B：D 从所选表读取各点的 `property`；B 从同一表读取点坐标、region 标签、洞/起伏记录和直接跨区关系。`own_team` 单独提供给 A/决策，不进入 `maps.yaml`。这两个地图选择值在一场运行中固定。地图只在启动时选择，换地图就重启整套运行，包括 Nav2 的地图；不做运行中切换（2026-11-30 用户确认）。
+`map_type` 与 `enable_tunnel` 必须以相同值提供给 D 和 B：D 从所选表读取各点的 `property`；B 从同一表读取点坐标、region 标签、洞/起伏记录和直接跨区关系。`own_team` 单独提供给 A，不进入 `maps.yaml`。这两个地图选择值在一场运行中固定。地图只在启动时选择，换地图就重启整套运行，包括 Nav2 的地图；不做运行中切换（2026-11-30 用户确认）。
 
 地图参考图应为覆盖完整场地的俯视图或场地图/CAD，能辨认区域边界、洞、起伏通道和战略点。图上标明坐标原点与 x/y 正方向；有透视的现场照片应另配俯视图或校正图。图像供人工确认几何和标点，不代替数值坐标：点坐标、多边形顶点和标定数据仍须以米填写。若只能给像素坐标，另提供图上已知长度以换算为米。
 
@@ -363,14 +363,14 @@ maps:
 | 区域 | 每个 region 的名称和一个或多个多边形；不同 region 的多边形不得重叠 | map profile |
 | 点表 | 六张完整且独立的表；每个点填写 `id`、`property`、`xy` 和 `region` | `map_type` + `enable_tunnel` |
 | 战略点用途 | 每个点的 `property`：home、patrol、retake、outpost 或六种增益点用途名，由用户逐点填写 | 所选点表 |
-| 操作手坐标红蓝转换 | `enable_red_blue_calibration`：只控制 A 是否按 `own_team` 转换操作手坐标，与 map 标定无关；UC/UL 开启，神秘非官方地图关闭 | map profile |
-| 官方图到 map 标定 | `enable_official_to_map_calibration`；UC/UL 开启，神秘非官方地图关闭 | map profile |
+| 场地坐标红蓝转换 | `enable_red_blue_calibration`：控制 A 是否按 `own_team` 与 UC `28×15` 转换场地坐标（含操作手目标及队友/敌方位置），与 map 标定无关；UC/UL 开启，神秘非官方地图关闭 | map profile |
+| 官方图到 map 标定 | `enable_official_to_map_calibration`；对齐 27BT_UC `nav_to_field.enabled` 未标定停车门控，UC/UL 开启，神秘地图未填表时保持关闭、启用时改为开启并填恒等变换 | map profile |
 | 标定样本 | 可选。填了就是 2 到 6 条，每条是同一洞的洞名、官方图中心坐标和实地 map 中心坐标；只是离线标定工具的输入 | map profile，独立于点表 |
-| 坐标变换 | 解出的官方图到 map 的相似变换：缩放、旋转角、平移。UC/UL 必须有；没做实地标定时填不变换 | map profile |
+| 坐标变换 | 解出的 Nav2 `map` 到官方图（`decision`）的相似变换（与 27BT-UC 同方向）：缩放、旋转角、平移。UC/UL 必须有；没做实地标定时填不变换 | map profile |
 | 洞与起伏点 | 各自点表按该哨兵构型填写需要的通道；洞的中心与两侧对正点写在洞记录里，起伏通道的两个侧点写在起伏记录里，它们的 region 都由人工填写 | 点表 |
 | 直接跨区 | 每张点表中不触发洞/起伏流程而直接普通导航的 region 对；适用时将同侧 low↔high 明确列入 | 所选点表 |
 
-配置规则不替用户决定某个点属于哪个 region、哪个点是 home、巡逻点有哪些、哪些洞/起伏存在或哪些区域可直接导航；这些全部来自上表的人工输入。UC/UL profile 固定启用两类标定，神秘地图固定关闭两类标定；UC 启用前哨，UL 与神秘地图关闭前哨。UC 的两项资源开关全开，UL 全关；神秘地图的资源开关未知。基地增益点和堡垒增益点两个开关（2026-11-30 用户要求加上）UC 打开、UL 关闭，神秘地图未知。
+配置规则不替用户决定某个点属于哪个 region、哪个点是 home、巡逻点有哪些、哪些洞/起伏存在或哪些区域可直接导航；这些全部来自上表的人工输入。UC/UL profile 固定启用两类标定，神秘地图关闭红蓝转换、未填表时保持 `enable_official_to_map_calibration=false`（未标定停车）并在启用时改 `true` + 恒等变换；UC 启用前哨，UL 与神秘地图关闭前哨。UC 的两项资源开关全开，UL 全关；神秘地图的资源开关未知。基地增益点和堡垒增益点两个开关（2026-11-30 用户要求加上）UC 打开、UL 关闭，神秘地图未知。
 
 区域不设 priority。同一 region 可以有多个多边形；不同 region 的多边形不得重叠，一个位置落在哪个 region 的多边形里就属于哪个 region。
 
@@ -485,9 +485,9 @@ direct_region_pairs:
 
 `property` 是每个点的用途，取 home、patrol、retake、outpost 或六种增益点用途名之一（`own_outpost_gain`、`enemy_outpost_gain`、`own_fortress_gain`、`enemy_fortress_gain`、`own_base_gain`、`enemy_base_gain`），由用户逐点填写；D 只按 `property` 选点。每张表的所有点、洞记录和起伏记录位于同一个点表配置项中；洞 ID、折叠区四角、洞中心和两侧对正点同属一条洞记录，记录自带这些坐标，不引用 `points` 中的 ID。点本身只在 `points` 中定义一次。标定样本位于地图级 `calibration`，不属于任何点表。
 
-地图图像/点位坐标框架：五张图像均随 `maps.yaml` 配套提供，UC/UL 各包括官方图和实地 map 图，神秘地图图像标注点 ID/性质；所有点坐标与 region 多边形顶点均以米记录。UC/UL 点表坐标和 region 多边形按官方图坐标系记录；实地 map 图的坐标系就是 Nav2 定位使用的 `map` 系，B 用洞中心样本建立官方图坐标系到 `map` 系的相似变换，红蓝两局共用同一份。神秘地图不应用这两项标定，其点表坐标按神秘地图图像采用的坐标框架记录。
+地图图像/点位坐标框架：五张图像均随 `maps.yaml` 配套提供，UC/UL 各包括官方图和实地 map 图，神秘地图图像标注点 ID/性质；所有点坐标与 region 多边形顶点均以米记录。UC/UL 点表坐标和 region 多边形按官方图坐标系记录；实地 map 图的坐标系就是 Nav2 定位使用的 `map` 系，B 用洞中心样本建立 Nav2 `map` 系到官方图坐标系（`decision` 系）的相似变换（与 27BT-UC 同方向），红蓝两局共用同一份。神秘地图不应用红蓝转换，其点表坐标按神秘地图图像采用的坐标框架记录；未填表时保持 `enable_official_to_map_calibration=false`（未标定停车），启用时改 `true` 并填恒等变换。
 
-`tunnel_center_samples` 可以不填。填了就是 2 到 6 条，每条包含一个洞名、该洞中心在官方图中的坐标，以及同一条洞中心在实地 map 中的坐标。它们只用来在离线工具里解出官方图坐标系到 Nav2 `map` 系的相似变换，解出的变换写在 profile 的 `transform` 里，红蓝两局共用同一份。神秘非官方地图关闭两项标定，不需要变换，也不提供标定样本。样本与过洞/不过洞点表相互独立；它们不能用来生成、筛选或补全任一张点表。
+`tunnel_center_samples` 可以不填。填了就是 2 到 6 条，每条包含一个洞名、该洞中心在官方图中的坐标，以及同一条洞中心在实地 map 中的坐标。它们只用来在离线工具里解出实地 Nav2 `map` 系到官方图坐标系（`decision` 系）的相似变换，解出的变换写在 profile 的 `transform` 里，红蓝两局共用同一份。神秘非官方地图关闭红蓝转换、不提供标定样本，未填表时保持 `enable_official_to_map_calibration=false`（未标定停车），启用时改 `true` 并填恒等变换。样本与过洞/不过洞点表相互独立；它们不能用来生成、筛选或补全任一张点表。
 
 如果地图没有前哨任务，`enable_outpost` 显式为 false，表中没有 `property` 为 retake 或 outpost 的点；这类地图按血弹回家规则和 patrol 点选择移动点。
 
@@ -499,8 +499,8 @@ direct_region_pairs:
 | `UC` | `false` | UC 不过洞 | 开启 | 全开 | 有 | 有 |
 | `UL` | `true` | UL 过洞 | 开启 | 全关 | 无 | 无 |
 | `UL` | `false` | UL 不过洞 | 开启 | 全关 | 无 | 无 |
-| `unofficial_mystery` | `true` | 神秘地图过洞 | 关闭 | 未知 | 无 | 未知 |
-| `unofficial_mystery` | `false` | 神秘地图不过洞 | 关闭 | 未知 | 无 | 未知 |
+| `unofficial_mystery` | `true` | 神秘地图过洞 | 红蓝关；map 未填表关（停车）、启用开+恒等 | 未知 | 无 | 未知 |
+| `unofficial_mystery` | `false` | 神秘地图不过洞 | 红蓝关；map 未填表关（停车）、启用开+恒等 | 未知 | 无 | 未知 |
 
 每张点表的洞表使用该地图/构型自己的洞数，可以与其他表不同；不过洞表显式填写 `tunnels: []`。每张点表里洞和起伏只能有一种（2026-11-30 用户确认）：过洞表只有洞、没有起伏，过洞开启时起伏一定关着，哪怕地图上真有起伏；不过洞表没有洞，跨区域只走起伏或直接跨区。一个洞记录把 tunnel ID、洞中心坐标和两个侧对正点（各带坐标与人工填写的 region）放在一起。中心点提供洞内连续通过位置，不判 region。三个坐标共同确定洞的位置与轴线。两侧点不带固定行进方向：从哪一侧 region 出发，就用哪侧点作入口、另一侧点作出口；反向时交换入口和出口，中心点不变。点表不固定洞数或洞名，路由不写死洞坐标。
 
@@ -523,7 +523,7 @@ direct_region_pairs:
 
 B 从所选点表的 region 与通行数据构造图。`enable_tunnel=false` 时选择不过洞表且不建立洞边；`enable_tunnel=true` 时选择过洞表并使用该表的洞边。所选点表声明的起伏边按起伏通行，表里没有就不走。同 region 和 `direct_region_pairs` 是普通导航边。仅有洞边的路线沿用 UC B 规则：优先最少洞数；在当前可行的最少洞数洞中，按本车当前位置到洞中心的距离选择最近者；每次到洞出口后重新按当时位置选择下一洞。只存在一条起伏边路线时，按配置的两侧点确定方向并通过；包含多条起伏边、或洞与起伏边可组合出多条路线时的路线代价/优先规则尚未定义，见第 15 节。若当前表和开关没有可达路线，不执行该跨 region 请求。更换 profile/点表后不沿用旧表连接关系。
 
-地图中的点表坐标与区域多边形都以米记录，UC/UL 使用官方图坐标系。UC/UL 的 profile 打开红蓝标定和官方图到实地 map 标定，并带有解出的相似变换 `transform`，B 直接加载它，红蓝两局共用同一份；洞中心样本只是可选的离线标定输入。神秘非官方地图不应用这两项标定。以上开关由 `map_type` 选出的 profile 决定，不由 `enable_tunnel` 决定。操作手点沿用 A 转换到己方 decision 坐标后交给 B 的既有处理。
+地图中的点表坐标与区域多边形都以米记录，UC/UL 使用官方图坐标系。UC/UL 的 profile 打开红蓝标定和官方图到实地 map 标定，并带有解出的相似变换 `transform`，B 直接加载它，红蓝两局共用同一份；洞中心样本只是可选的离线标定输入。神秘非官方地图关闭红蓝转换，未填表时保持 `enable_official_to_map_calibration=false`（未标定停车），启用时改 `true` 并填恒等变换。以上开关由 `map_type` 选出的 profile 决定，不由 `enable_tunnel` 决定。操作手点沿用 A 转换到己方 decision 坐标后交给 B 的既有处理。
 
 区域分类读取 `regions` 中的多边形：位置落在哪个 region 的多边形里就属于哪个 region；每个 region 可有多个多边形，不同 region 的多边形不重叠。region 名称和多边形由各 profile 提供。区域多边形用于分类本车位姿和操作手坐标；点表中普通点及通道侧点的 region 仍由用户手工填写，多边形分类不自动改写点表标签。洞中心不判 region。穿越期间区域保持为起点 region；到达另一侧对正点后更新为终点 region。
 
@@ -738,7 +738,7 @@ D 的 AimClient 在四个业务字段变化时生成新的 `request_id` 并发�
 
 操作手输入是坐标，不是点表 ID。B 从 A 的 `/referee/state` 读取 `referee_alive`、`has_operator_target` 和 `operator_target_x/y`；A 在官方坐标中先判断原始 `(0,0)` 无目标，再按 `own_team` 转成己方 decision 坐标。B 不做红蓝变换，只按地图坐标处理将目标变为 Nav2 map 目标。操作手坐标与本车转换位姿共用区域分类过程。
 
-A 按原始 `map_target_x/y` 是否为 `(0,0)` 产生 `has_operator_target`，再将有效坐标按 `own_team` 转成己方 decision 坐标。B 收到 `has_operator_target=false` 时不建立人工任务；收到目标时仅在 `referee_alive == 1` 且坐标不同于上次记录时建立/替换任务。相同坐标是裁判重发，不建立新任务。上次坐标和当前任务分开保存；释放任务不清除上次坐标。B 不从变换后坐标推导有效性。比赛不进行时，B 清除人工任务和坐标去重记录。
+A 按原始 `map_target_x/y` 是否为 `(0,0)` 产生 `has_operator_target`，再将有效坐标按 `own_team` 转成己方 decision 坐标。B 收到 `has_operator_target=false` 时不建立人工任务；收到目标时仅在 `referee_alive == 1` 且坐标不同于上次记录时建立/替换任务。相同坐标是裁判重发，不建立新任务。上次坐标和当前任务分开保存；释放任务不清除上次坐标。B 不从变换后坐标推导有效性。比赛不进行时，B 清除人工任务；坐标去重记录跨比赛保留，仅在 A 报无操作手目标（`referee_alive=true && has_operator_target=false`）时清除。
 
 人工任务优先于 D 的自主目标；人工任务期间只保留最新的决策目标。若 D 替换其 Action Goal，旧 Goal 取消，新 Goal 保持 RUNNING 并暂存。新人工坐标替换当前人工任务。人工任务没有固定过期时间；只有不同的新坐标替换它，或最终人工目标到达后连续脱战满 10 秒才交还给最新决策目标。到达人工点不向 D 报告决策成功。
 
@@ -766,7 +766,7 @@ B 的一次导航 Action 只有成功与取消两种终态：
 
 D 替换导航目标时，旧 B Action Goal 进入 CANCELED，新 Goal 成为 B 当前请求。人工占用或已提交洞/起伏通行期间，新 Goal 可保持 RUNNING 并由 B 暂存；物理通行完成后 B 执行最新目标。B 取消普通 Nav2 导航时仅取消自己的 goal handle。D 显式取消时一样处理：Action 立刻按取消结束，B 把最新目标记下，已提交的洞或起伏走到出口、恢复 ROTOR 后再执行（沿用 27BT-UC 的做法，2026-11-30 用户确认）。
 
-没有可用通行关系时，B 不发送 Nav2 目标且不报告成功，当前业务 Action 保持 RUNNING，phase 保持 0。Nav2 只有成功和执行中两种情况，没有失败；B 不设 FAILED 终态，不重试，不自行放弃任务（沿用 27BT-UC，2026-11-30 用户确认）。
+没有可用通行关系时，B 不发送 Nav2 目标且不报告成功，当前业务 Action 保持 RUNNING，有活动决策目标时 phase 保持 1（对齐 27BT-UC；无目标或 Standby 时为 0）。Nav2 只有成功和执行中两种情况，没有失败；B 不设 FAILED 终态，不重试，不自行放弃任务（沿用 27BT-UC，2026-11-30 用户确认）。
 
 ## 10. B 的行为树和运行状态
 
@@ -774,16 +774,16 @@ B 持有独立树。控制流程沿用 UC 的 ReactiveSequence、ReactiveFallbac
 
 ```text
 ReactiveSequence(BRoot)
-├─ ReadInputs
+├─ ReadNavInputs
 └─ ReactiveFallback(MatchOrStandby)
    ├─ ReactiveSequence(InMatch)
-   │  ├─ MatchRunning
+   │  ├─ IsMatchRunning
    │  ├─ ObserveOperator
    │  ├─ ReactiveFallback(OperatorOrDecisionTarget)
    │  │  ├─ Sequence(OperatorTask)
    │  │  │  ├─ HasOperatorTask
    │  │  │  └─ ReactiveFallback(ReleaseOrKeep)
-   │  │  │     ├─ ForceFailure(Sequence): OperatorClear10s → ConsumeOperator
+   │  │  │     ├─ ForceFailure(Sequence): OperatorClearDue → ConsumeOperator
    │  │  │     └─ Sequence: HasOperatorTask → SelectOperatorTarget
    │  │  └─ Sequence(DecisionTask): SelectDecisionTarget
    │  └─ ReactiveFallback(RouteAndExecute)
@@ -801,9 +801,9 @@ ReactiveSequence(BRoot)
 
 | BT 节点类别 | 节点 | 用途 |
 | --- | --- | --- |
-| `SyncActionNode` | `ReadInputs`、`ObserveOperator`、`PrepareTunnel/Rough`、`CompleteTunnel/Rough`、`ConsumeOperator`、`Select*Target` | 更新一次性输入/运行事实或选定本段任务 |
+| `SyncActionNode` | `ReadNavInputs`、`ObserveOperator`、`PrepareTunnel/Rough`、`CompleteTunnel/Rough`、`ConsumeOperator`、`Select*Target` | 更新一次性输入/运行事实或选定本段任务 |
 | `StatefulActionNode` | `NavigateToPose`、`NavigateThroughPoses`、`SetFollow`、`SetRotor`、`RequestFold`、`RequestUnfold` | 跨 tick 等待 Nav2 Action 结果或电控反馈 |
-| `Condition` | `MatchRunning`、`HasOperatorTask`、`OperatorClear10s`、`NeedsTunnel/Rough`、`Folded`、`Unfolded` | 判定并选择树分支 |
+| `Condition` | `IsMatchRunning`、`HasOperatorTask`、`OperatorClearDue`、`NeedsTunnel/Rough`、`Folded`、`Unfolded` | 判定并选择树分支 |
 | 控制节点 | `ReactiveSequence`、`ReactiveFallback`、有记忆的 `Sequence`、`ForceFailure` | 表达比赛门控、人工优先级及单次跨洞/起伏的顺序 |
 
 `ObserveOperator` 只更新人工目标到达状态和连续脱战计时，不重新发送导航目标。`ForceFailure` 包住人工任务释放分支：计时满足后清除人工任务，再让本 tick 的 fallback 继续落到最新决策目标。
@@ -829,7 +829,7 @@ ReactiveSequence(BRoot)
 | 前哨任务的开火 | UC 固定开局到位后指定打对面前哨 | 到 retake 点、outpost 点后优先打前哨；打前哨期间本车掉血超过待定比例时改为自由开火（2.6 节） |
 | 掉血后找不到目标 | 该版没有 | 掉血超过待定比例、未脱战且自瞄无目标时，C 经桥给电控发角度让云台转过去找，直到自瞄有目标；已暂停，等看过自瞄源码后再定，线协议待定 |
 | 场地坐标 | 示例采用固定 28×15 | 每图自定米制坐标原点和轴向；总宽高不作为必填输入 |
-| 地图标定 | 使用 UC B 的标定变换 | UC/UL 使用地图级 tunnel ID 与同洞中心坐标样本，神秘地图关闭两类标定；样本独立于点表 |
+| 地图标定 | 使用 UC B 的标定变换 | UC/UL 使用地图级 tunnel ID 与同洞中心坐标样本，神秘地图关闭红蓝转换，map 标定未填表关（停车）、启用时开并填恒等变换；样本独立于点表 |
 | 过洞 | 跨区按 tunnel graph，最少洞数优先；同为最少洞数时按当前位置到洞中心距离选择下一洞 | `enable_tunnel` 直接选择该地图的过洞或不过洞完整点表 |
 | 洞与点表 | 该版列出当前洞配置 | 六张完整点表同放一份地图数据中；各表含点 id/property/xy/region 及洞/起伏定义 |
 | 起伏通行 | 本方案新增 | 只出现在不过洞表里（洞和起伏二选一）；每条只提供两个带人工 region 的侧点，执行时切 FOLLOW 通过并恢复 ROTOR，不折叠 |
@@ -849,7 +849,7 @@ ReactiveSequence(BRoot)
 
 - 提供 `map_type` 和 `enable_tunnel` 后，选择结果严格按第 4 节六行映射；不读取其他地图或构型选择参数。
 - D 与 B 收到相同的 `map_type`、`enable_tunnel`，分别从同一张表读取各点的用途和几何；切换地图后巡逻环显式变成新表的巡逻顺序。
-- UC/UL 的 profile 带解出的相似变换，切换 `enable_tunnel` 不改变它；洞中心样本是可选的离线标定输入，填了就检查条数和洞名。神秘地图不执行两类标定。
+- UC/UL 的 profile 带解出的相似变换，切换 `enable_tunnel` 不改变它；洞中心样本是可选的离线标定输入，填了就检查条数和洞名。神秘地图不执行红蓝转换；未填表时保持 `enable_official_to_map_calibration=false`（未标定停车），启用时改为 `true` 并填恒等变换。
 - `enable_tunnel=true` 时，读取该地图的过洞点表，洞入口、中心和出口来自该表，按设计中的 FOLLOW、折叠、中心/出口、展开、ROTOR 顺序执行。
 - `enable_tunnel=false` 时，选择不过洞点表，不运行洞树、不发送洞多位姿 Action、不发折叠/展开命令。
 - 表里没有起伏记录时不走起伏，通道表为空；有起伏记录时按配置的两个带人工 region 的对正点双向通行，执行期间为 FOLLOW，结束后恢复 ROTOR，不折叠。
@@ -871,12 +871,12 @@ ReactiveSequence(BRoot)
 
 以下内容是目前不能从用户已给要求或指定的 27BT-UC B 设计唯一推出的设计决定；在确认前不伪装成已定逻辑，也不加自动保护行为：
 
-1. **坐标与标定公式**：已确认：UC/UL 点表与 region 多边形以官方图坐标系记录（UC 即红方基准场地坐标）；实地 map 坐标系就是 Nav2 `map` 系；神秘地图不标定。标定在离线工具里做（2026-11-30 用户确认）：用洞中心对应点解相似变换，旋转加平移、缩放默认为 1，两个点唯一解，三个点及以上最小二乘；解出的变换写进地图 profile，B 直接加载，运行时不拟合。验收阈值沿用 27BT-UC 标定工具的默认值：点残差 0.05 米，留一残差 0.10 米（2026-12-01 用户确认）。神秘地图关闭标定，其点表坐标与 Nav2 `map` 是否直接重合仍待确认。红蓝部分已确认：map 变换红蓝两局共用同一份；`enable_red_blue_calibration` 只控制 A 是否对操作手坐标做红蓝转换；操作手目标坐标只在 UC 比赛下发，其他情况裁判系统一直下发 `(0,0)`，A 在任何变换之前判为无目标、不转发。
+1. **坐标与标定公式**：已确认：UC/UL 点表与 region 多边形以官方图坐标系记录（UC 即红方基准场地坐标）；实地 map 坐标系就是 Nav2 `map` 系；神秘地图关闭红蓝转换，未填表时保持 `enable_official_to_map_calibration=false`（未标定停车），启用时改 `true` 并填恒等变换。标定在离线工具里做（2026-11-30 用户确认）：用洞中心对应点解相似变换，旋转加平移、缩放默认为 1，两个点唯一解，三个点及以上最小二乘；解出的变换写进地图 profile，B 直接加载，运行时不拟合。验收阈值沿用 27BT-UC 标定工具的默认值：点残差 0.05 米，留一残差 0.10 米（2026-12-01 用户确认）。神秘地图启用时按恒等变换填 `transform`，其点表坐标与 Nav2 `map` 是否直接重合仍待确认。红蓝部分已确认：map 变换红蓝两局共用同一份；`enable_red_blue_calibration` 控制 A 是否按 UC `28×15` 对场地坐标（含操作手目标及队友/敌方位置）做红蓝转换；操作手目标坐标只在 UC 比赛下发，其他情况裁判系统一直下发 `(0,0)`，A 在任何变换之前判为无目标、不转发。
 2. **路由选择**：已定（2026-11-30 用户确认）：每张表里洞和起伏只能有一种，不存在混合路线；候选路线按通行段最少优先，段数相同时洞取下一洞中心最近、起伏取入口侧点最近，每走完一段重新选。
-3. **操作手释放边界**：不同坐标替换任务、到点后连续脱战 10 秒释放、比赛外清除任务与去重历史已定。`has_operator_target=false` 不建立新任务，也不清除现有任务；`referee_alive=0` 阻止建立新任务，但不会单独中断现有任务。
+3. **操作手释放边界**：不同坐标替换任务、到点后连续脱战 10 秒释放、比赛外清除人工任务（坐标去重记录跨比赛保留，仅在 A 报无操作手目标时清除）已定。`has_operator_target=false` 不建立新任务，也不清除现有任务；`referee_alive=0` 阻止建立新任务，但不会单独中断现有任务。
 4. **取消正在进行的通行**：已定（沿用 27BT-UC，2026-11-30 用户确认）：目标替换、显式取消或新人工坐标在已提交洞/起伏通行期间，Action 立刻按取消结束，B 记下最新目标，当前通行到出口、恢复 ROTOR 后再执行。
 5. **Nav2 非成功结果**：已定（2026-11-30 用户确认，与 27BT-UC 一致）：Nav2 只有成功和执行中，没有失败。B 不设 FAILED 终态，不重试，不自行放弃任务。
-6. **不可达目标的 phase**：已定（2026-11-30 用户确认）：没有走法的跨区目标不提交 Nav2 目标，Action 保持 RUNNING，phase 保持 0。
+6. **不可达目标的 phase**：已定（2026-12-14 对齐 27BT-UC 并由用户确认）：没有走法的跨区目标或失定位期间不提交 Nav2 目标，Action 保持 RUNNING，有活动决策目标时 phase 保持 1（无目标或 Standby 时为 0）。
 7. **途经点生产**：已定（沿用 27BT-UC，2026-11-30 用户确认）：B 的 `route_point_ids` 接口保留，每个途经点当普通目标逐个走；BBT 决策只产生最终战略点 ID，当前发送空数组。
 8. **C 的决策规则**：D 给 C 的意图已定，见第 2.6 节。打前哨期间改为自由开火的规则已定（2.6 节）：从到点起受到的伤害比到点时多 120，“一次受到击打”的算法见 2.6 节（2026-11-30 用户确认）。前哨以外的 `target_type/target_id` 用法未定义。不得根据 RefereeState 中的敌方位置字段自行推导。前哨阵地的控制转化和前哨站重建机制（RMUC 2027 规则手册 V1.0.0，PDF 第 95、97 页）由用户核对后再讨论，讨论前不据此增加决策分支。
 9. **地图在线切换**：已定（2026-11-30 用户确认）：地图只在启动时选择，换地图重启整套运行，不做运行中切换。
@@ -885,7 +885,7 @@ ReactiveSequence(BRoot)
 12. **掉血后找不到目标时的云台搜索**：状态为暂停（2026-11-30 用户决定：等看过自瞄源码后再讨论，在此之前 C 和桥都不改）。已记录的需求：新增话题，由自瞄回报有无打击目标；本车掉血超过一定比例、未处于脱战状态且自瞄没有目标时，C 经桥给电控发角度，电控让云台转这个角度，不回反馈；条件仍在且仍无目标就再发，直到自瞄回报有目标。C 和桥的修改已获用户授权，但暂停期间不实施。恢复讨论时要定：掉血比例（以及是否与打前哨改自由开火的比例相同）、每次转的角度和方向、再发的间隔、找到目标后的处理、过洞中是否不找、判断是否放在 C 里、话题名与消息类型、电控线协议的角度指令。
 13. **前哨增益点补给**：已全部确定，见 2.5 节（2026-11-30 用户确认）。
 
-14. **神秘地图的规则**：两项资源开关未知（2026-11-30 用户确认），红蓝处理和地图数据也待定；现按关闭前哨、关闭两类标定填写，有新信息再改。
+14. **神秘地图的规则**：两项资源开关未知（2026-11-30 用户确认），红蓝处理和地图数据也待定；现按关闭前哨、关闭红蓝转换、`enable_official_to_map_calibration=false`（未填表未标定停车，启用时改 `true` + 恒等变换）填写，有新信息再改。
 15. **基地增益点、堡垒增益点**：已定（2026-11-30 用户确认）：只留开关、把点加进点表，现在不定规则。开关 `enable_base_gain`、`enable_fortress_gain`：UC 开、UL 关、神秘地图未知；UC 过洞表加入 205、207、210、212（第 4 节）。以后要定规则时可参考的规则事实（RMUC 2027 规则手册 V1.0.0，PDF 第 106、108 页）：己方基地增益点在七分钟阶段给激活的己方机器人 50% 防御、可兑换允许发弹量、解除虚弱；己方堡垒增益点只在己方前哨阵地不被己方控制时生效，给 50% 防御、射击热量冷却增益和“储备允许发弹量”；比赛 3 分钟后且己方控制对方前哨阵地时，可激活对方堡垒增益点，单次连续激活满 10 秒使对方基地护甲展开，激活者期间 100% 易伤。
 
 除此之外，用户定义的地图图像、各区域多边形、六张表中的点/洞/起伏坐标、点性质、region 标签、home、巡逻顺序和前哨点清单都属于待填写数据，不由本文虚构（UC 过洞表的点和巡逻顺序已给出，见第 4 节）。

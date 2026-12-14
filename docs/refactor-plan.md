@@ -9,6 +9,8 @@
 - 地图库和 B 都不做任何和阵营有关的变换，同 27BT-UC：点表、区域、标定变换不随阵营变，红蓝转换只有 A 对操作手坐标做。
 - 标定照 27BT-UC 的做法：离线工具用洞中心解出相似变换，写进 profile；B 只加载变换，运行时不拟合；没做实地标定时填不变换。洞中心样本是可选输入。
 
+> **2026-12-14 对齐更新**：除决策逻辑外，BBT 执行器/桥/坐标链路已按 `27BT_UC` 现行代码对齐，详见 [navigation-executor.md 第 0 节](navigation-executor.md)。B 节点与引擎核心均不接收 `own_team`、不做任何阵营变换，Nav2 `map` 沿用 `27BT_UC` 己方基准与红蓝同目标约定；UC 判区改用 `27BT_UC` 分区文件的全覆盖分层模型。多地图开关与起伏/直达扩展保留。
+
 ## 1. 目标
 
 按设计文档完全重写决策 D 和导航执行器 B，不沿用现有实现的结构。A、C、桥和消息接口按 27BT-UC 的设计保留，只在设计文档明确要求的地方改。
@@ -61,7 +63,7 @@
 
 - `config/maps.yaml`：UC 两张表写全；UL、神秘地图先只写 profile 和开关，点表留空。
 - `config/decision_params.yaml`：决策阈值（血量 30% 和 60%、弹量 50、150、30、金币 200、受伤 120、巡逻 15 秒、换点防抖 3 帧和 2 秒、购买间隔 10 秒）。
-- 运行参数：`map_type`、`enable_tunnel`、`own_team`，同时传给 D 和 B。
+- 运行参数：`map_type`、`enable_tunnel`，同时传给 D 和 B；`own_team` 仅传给 A。
 - 现有的 `decision.yaml`、`corridor_demo.yaml`、`plain_demo.yaml` 删除；测试和演示需要的小场地，改写成 `maps.yaml` 里的测试 profile 或测试内联数据。
 
 ### 3.5 删除的旧逻辑

@@ -413,11 +413,86 @@ def main():
         gate_first_goal.set()
         for p in procs:
             stop_proc(p)
+
+    # ---- 测试 4：蓝方 own_team:=blue 端到端联动（己方基准、红蓝同 map 目标） ----
+    to_pose_goals.clear()
+    sentry_poses.clear()
+    phases.clear()
+
+    procs = []
+    try:
+        with tempfile.TemporaryDirectory(prefix="bbt-integ-blue-") as tmp:
+            common = ["--ros-args", "-p", "map_type:=UC", "-p", "enable_tunnel:=false"]
+            procs.append(subprocess.Popen([a_bin, "--ros-args", "-p", "own_team:=blue"],
+                                          stdout=open(Path(tmp) / "a.log", "w"), stderr=subprocess.STDOUT))
+            procs.append(subprocess.Popen([c_bin],
+                                          stdout=open(Path(tmp) / "c.log", "w"), stderr=subprocess.STDOUT))
+            procs.append(subprocess.Popen([b_bin] + common,
+                                          stdout=open(Path(tmp) / "b.log", "w"), stderr=subprocess.STDOUT))
+            procs.append(subprocess.Popen([d_bin] + common,
+                                          stdout=open(Path(tmp) / "d.log", "w"), stderr=subprocess.STDOUT))
+
+            spin_until(
+                lambda: (
+                    summary_pub.get_subscription_count() >= 1
+                    and odom_pub.get_subscription_count() >= 1
+                    and len(phases) >= 1
+                ),
+                timeout=5.0,
+                description="test4 blue DDS discovery",
+            )
+
+            # 己方基准 map 约定（对齐 27BT_UC）：蓝方车在己方补给区 map (2.61, 1.52)，低弹量触发 home，
+            # B 与红方同样输出 map (2.61, 1.52)
+            summary = make_summary()
+            summary.bullet_17_remain = 20
+            odom = make_odom(2.61, 1.52)
+
+            def pump_blue():
+                summary_pub.publish(summary)
+                odom_pub.publish(odom)
+                fold_state_pub.publish(UInt8(data=4))
+                chassis_mode_pub.publish(UInt8(data=2))
+
+            spin_until(
+                lambda: (
+                    any(
+                        sp.header.frame_id == "decision"
+                        and abs(sp.pose.pose.position.x - 2.61) < 1e-2
+                        and abs(sp.pose.pose.position.y - 1.52) < 1e-2
+                        for sp in list(sentry_poses)
+                    )
+                    and any(
+                        abs(x - 2.61) < 1e-2 and abs(y - 1.52) < 1e-2
+                        for x, y in list(to_pose_goals)
+                    )
+                ),
+                timeout=8.0,
+                step_fn=pump_blue,
+                description="blue own-side /sentry_pose and home nav target",
+            )
+
+            # 蓝方操作手官方坐标 (28-3.2, 15-2.2) 经 A 转为己方 (3.2, 2.2) 后由 B 直接下发 map (3.2, 2.2)
+            to_pose_goals.clear()
+            summary.map_target_x = 28.0 - 3.2
+            summary.map_target_y = 15.0 - 2.2
+            spin_until(
+                lambda: any(
+                    abs(x - 3.2) < 1e-2 and abs(y - 2.2) < 1e-2
+                    for x, y in list(to_pose_goals)
+                ),
+                timeout=6.0,
+                step_fn=pump_blue,
+                description="blue operator target via A to B map goal",
+            )
+    finally:
+        for p in procs:
+            stop_proc(p)
         executor.shutdown()
         node.destroy_node()
         rclpy.shutdown()
 
-    print("PASS: full 4-node integration test (non-tunnel, tunnel, and mid-flight replacement)")
+    print("PASS: full 4-node integration test (non-tunnel, tunnel, mid-flight replacement, and blue own-side frame)")
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 // BBT 地图库：加载 maps.yaml，按 map_type + enable_tunnel 选出一张点表，做加载检查。
 //
 // 只管数据：不含决策或路由逻辑，不依赖 ROS，也不做任何和阵营有关的变换
-// （同 27BT-UC：点表、区域、标定变换都不随阵营变，红蓝转换只有 A 对操作手坐标做）。
+// （红蓝转换仅由 A 对裁判/操作手坐标执行；B 与地图库均不接收阵营、不做红蓝镜像，红蓝两局共用同一份 map 标定）。
 // 数据结构和加载检查见 docs/decision-logic.md 第 4 节、4.2 节。
 #pragma once
 
@@ -78,6 +78,17 @@ struct Region
   std::vector<std::vector<Vec2>> polygons;
 };
 
+// 全覆盖分层判区（对齐 27BT_UC 的 rmuc2027-region-partition）：按 order 升序匹配，
+// 后命中的层覆盖先命中的；每层同时测原多边形与镜像多边形（p -> (W-x, H-y)），
+// 镜像命中取 mirror_region。层多边形以红半模板存放，场内任意点得到唯一区域。
+struct CoverageLayer
+{
+  int order = 0;
+  std::string region;
+  std::string mirror_region;
+  std::vector<std::vector<Vec2>> polygons;
+};
+
 struct Images
 {
   std::string official;
@@ -92,8 +103,8 @@ struct CalibrationSample
   Vec2 field_map_center;
 };
 
-// 官方图坐标和 Nav2 map 坐标之间的相似变换：
-//   p_map = scale * R(rotation_deg) * p_official + translation
+// Nav2 map 坐标和官方图（decision）坐标之间的相似变换（与 27BT_UC 同方向）：
+//   p_official = scale * R(rotation_deg) * p_map + translation
 struct Similarity
 {
   bool present = false;   // profile 里有没有写 transform
@@ -111,7 +122,7 @@ struct Profile
 {
   std::string name;
   Images images;
-  bool enable_red_blue_calibration = false;        // 只控制 A 是否对操作手坐标做红蓝转换
+  bool enable_red_blue_calibration = false;        // 控制 A 是否按 UC 28x15 对场地坐标（含操作手与队友/敌方位置）做红蓝转换
   bool enable_official_to_map_calibration = false;
   Similarity transform;                            // 离线标定工具解出的；没做实地标定时是不变换
   std::vector<CalibrationSample> tunnel_center_samples;
@@ -121,6 +132,10 @@ struct Profile
   bool enable_base_gain = false;
   bool enable_fortress_gain = false;
   std::vector<Region> regions;
+  // 非空时 classify 走全覆盖分层模型（27BT_UC 对齐）；为空时退回按区域多边形的旧模型。
+  std::vector<CoverageLayer> coverage_layers;
+  double field_width = 28.0;                       // 镜像变换 p -> (W-x, H-y) 用
+  double field_height = 15.0;
   std::array<PointTable, 2> tables;                // [false] 不过洞表，[true] 过洞表
 };
 
@@ -134,7 +149,9 @@ bool validate_profile(const Profile& profile, bool enable_tunnel, std::string& e
 
 const PointTable& table(const Profile& profile, bool enable_tunnel);
 
-// 点属于哪个区域：返回 profile.regions 的下标。落在所有区域之外，或者落在两个区域的公共边上时返回 -1。
+// 点属于哪个区域：返回 profile.regions 的下标。
+// 有 coverage_layers 时按 27BT_UC 全覆盖分层语义（后层覆盖前层 + 镜像），场内任意点唯一区域；
+// 否则按区域多边形，落在所有区域之外或两个区域公共边上时返回 -1。
 int classify(const Profile& profile, Vec2 point);
 // 没有这个区域时返回 -1。
 int region_index(const Profile& profile, const std::string& name);

@@ -133,7 +133,7 @@ private:
       in.ammo = ref_state->bullet_17_remain;
       in.gold = ref_state->remaining_gold_coin;
       in.can_remote_ammo = ref_state->can_remote_ammo;
-      in.team_allowance_known = true;
+      in.team_allowance_known = (ref_state->team_allowance_left != 65535);
       in.team_allowance_left = ref_state->team_allowance_left;
       in.out_of_combat = ref_state->out_of_combat;
       in.injury_total_damage = static_cast<int64_t>(ref_state->injury_total_damage);

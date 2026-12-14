@@ -9,7 +9,7 @@ namespace bbt_decide
 {
 
 RefereeExecutor::RefereeExecutor(const rclcpp::NodeOptions& options)
-    : rclcpp::Node("bbt_referee_executor", options)
+    : rclcpp::Node("referee_executor", options)
 {
   const auto team = declare_parameter<std::string>("own_team", "");
   if (team != "red" && team != "blue")
@@ -256,7 +256,12 @@ RefereeExecutor::Command RefereeExecutor::compose_command() const
   command.buy_bullet_num = summary.exchanged_bullet_num;
   command.remote_buy_bullet_times = summary.exchanged_bullet_times;
   command.remote_buy_hp_times = summary.exchanged_blood_times;
-  command.state = encode_posture(summary.current_state, summary.posture_strengthened);
+  // 基线姿态保持当前姿态；current_state 不在 ATTACK..MOVE（如尚未建立=0）时发 0（不下姿态命令），
+  // 对齐 27BT_UC，避免由未知/越界姿态算出虚假姿态码。
+  command.state =
+      (summary.current_state >= Intent::ATTACK && summary.current_state <= Intent::MOVE)
+          ? encode_posture(summary.current_state, summary.posture_strengthened)
+          : 0;
   for (const auto& slot : slots_)
   {
     if (!slot.active) continue;

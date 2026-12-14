@@ -15,7 +15,7 @@ int main(int argc, char** argv)
   }
   catch (const std::exception& error)
   {
-    RCLCPP_FATAL(rclcpp::get_logger("bbt_referee_executor"), "%s", error.what());
+    RCLCPP_FATAL(rclcpp::get_logger("referee_executor"), "%s", error.what());
     code = 1;
   }
   rclcpp::shutdown();

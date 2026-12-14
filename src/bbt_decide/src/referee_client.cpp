@@ -30,7 +30,8 @@ RefereeClient::RefereeClient(rclcpp::Node& node)
       [this](Result::ConstSharedPtr value) {
         std::lock_guard<std::mutex> lock(mutex_);
         auto found = entries_.find(value->request_id);
-        if (found == entries_.end() || found->second.intent.operation != value->operation) return;
+        if (found == entries_.end() || !found->second.submitted ||
+            found->second.intent.operation != value->operation) return;
         auto& active = active_[slot(value->operation)];
         if (active == value->request_id) active.reset();
         entries_.erase(found);
@@ -60,8 +61,18 @@ void RefereeClient::submit_pending()
   if (state_ && state_->game_progress != 4) return;
   // DDS尚未匹配A时保留本地新意图，不把没有接收者的发布当作已提交。
   if (intent_pub_->get_subscription_count() == 0) return;
-  // A 给出终态前每次调用都重发：结果到达时 entries_ 里的条目被删除，重发随之停止。
-  for (auto& item : entries_) intent_pub_->publish(item.second.intent);
+  // A 给出终态前按 100 ms 间隔幂等补发：结果到达时 entries_ 里的条目被删除，重发随之停止。
+  const auto now = std::chrono::steady_clock::now();
+  for (auto& item : entries_)
+  {
+    auto& entry = item.second;
+    if (!entry.submitted || (now - entry.last_sent) >= std::chrono::milliseconds(100))
+    {
+      intent_pub_->publish(entry.intent);
+      entry.submitted = true;
+      entry.last_sent = now;
+    }
+  }
 }
 
 bool RefereeClient::busy() const

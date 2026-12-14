@@ -113,6 +113,21 @@ if(BUILD_TESTING)
   target_link_libraries(bbt_navigation_tests bbt_navigation)
   add_test(NAME bbt_navigation_test COMMAND bbt_navigation_tests)
 
+  # 跨仓库判区差分测试（可选）：只读编入 27BT_UC 的 ROS-free 导航核心，逐点比对判区。
+  # 传 -DUC27_SOURCE_DIR=<27BT_UC/src/sentry_decide> 才构建；不传则 BBT 独立构建，跳过本测试。
+  set(UC27_SOURCE_DIR "" CACHE PATH "27BT_UC sentry_decide source dir for the cross-repo region diff test (optional)")
+  if(UC27_SOURCE_DIR)
+    add_executable(bbt_uc_region_diff_test
+      test/uc_region_diff_test.cpp
+      ${UC27_SOURCE_DIR}/src/navigation_core.cpp
+      ${UC27_SOURCE_DIR}/src/config_loader.cpp
+      ${UC27_SOURCE_DIR}/src/core.cpp)
+    target_compile_definitions(bbt_uc_region_diff_test PRIVATE SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    target_include_directories(bbt_uc_region_diff_test PRIVATE ${UC27_SOURCE_DIR}/include)
+    target_link_libraries(bbt_uc_region_diff_test bbt_map yaml-cpp)
+    add_test(NAME bbt_uc_region_diff_test COMMAND bbt_uc_region_diff_test)
+  endif()
+
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   add_test(NAME bbt_decide_node_test COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/test/node_integration_test.py

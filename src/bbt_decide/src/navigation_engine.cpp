@@ -32,7 +32,6 @@ private:
 
 constexpr uint8_t kGameProgressInMatch = 4;
 constexpr double kOperatorReleaseSec = 10.0;
-constexpr double kCoordEps = 1e-6;
 constexpr int kInfHops = 1000000;
 
 bool is_finite_vec(Vec2 p) { return std::isfinite(p.x) && std::isfinite(p.y); }
@@ -42,11 +41,6 @@ double dist_sq(Vec2 a, Vec2 b)
   const double dx = a.x - b.x;
   const double dy = a.y - b.y;
   return dx * dx + dy * dy;
-}
-
-bool same_coord(Vec2 a, Vec2 b)
-{
-  return std::abs(a.x - b.x) <= kCoordEps && std::abs(a.y - b.y) <= kCoordEps;
 }
 
 struct CrossingEdge
@@ -263,7 +257,6 @@ struct NavigationEngine::Impl
 
   // 运行事实（全部保存在 Impl，BT 节点无状态）
   int current_region_idx = -1;
-  bool region_frozen = false;
 
   // 操作手任务与去重坐标分开保存
   bool has_last_operator_xy = false;
@@ -299,7 +292,6 @@ struct NavigationEngine::Impl
   uint64_t next_nav2_goal_id = 1;
   uint64_t active_nav2_goal_id = 0;
   bool active_nav2_is_through = false;
-  Vec2 active_nav2_target_map;
   int32_t active_nav2_for_decision_pt = -1;
   bool active_nav2_for_operator = false;
 
@@ -356,6 +348,12 @@ struct NavigationEngine::Impl
            crossing_stage == CrossingStage::RoughSetRotor;
   }
 
+  // 到达洞口对正点后的过洞阶段（SetFollow..SetRotor）：用于上报 phase=2 禁火。
+  bool is_committed_tunnel() const
+  {
+    return is_tunnel_stage() && crossing_stage != CrossingStage::TunnelEntry;
+  }
+
   void cancel_active_nav2_if_any()
   {
     if (active_nav2_goal_id != 0)
@@ -368,24 +366,30 @@ struct NavigationEngine::Impl
     }
   }
 
+  bool has_valid_calibration() const
+  {
+    return profile.enable_official_to_map_calibration && profile.transform.valid();
+  }
+
+  // 调用方均已通过 has_valid_calibration() 门控，这里无条件应用标定变换。
   Vec2 to_map(Vec2 official) const
   {
-    return profile.enable_official_to_map_calibration ? profile.transform.to_map(official) : official;
+    return profile.transform.to_map(official);
   }
 
   Vec2 to_official(Vec2 map) const
   {
-    return profile.enable_official_to_map_calibration ? profile.transform.to_official(map) : map;
+    return profile.transform.to_official(map);
   }
 
   void issue_to_pose(Vec2 target_official, bool for_operator, int32_t for_decision_pt)
   {
+    if (!has_valid_calibration()) return;
     cancel_active_nav2_if_any();
     const uint64_t gid = next_nav2_goal_id++;
     const Vec2 map_pt = to_map(target_official);
     active_nav2_goal_id = gid;
     active_nav2_is_through = false;
-    active_nav2_target_map = map_pt;
     active_nav2_for_operator = for_operator;
     active_nav2_for_decision_pt = for_decision_pt;
     output.start_nav2_to_pose = Nav2ToPoseRequest{gid, map_pt};
@@ -393,6 +397,7 @@ struct NavigationEngine::Impl
 
   void issue_through_poses(Vec2 center_official, Vec2 exit_official)
   {
+    if (!has_valid_calibration()) return;
     cancel_active_nav2_if_any();
     const uint64_t gid = next_nav2_goal_id++;
     active_nav2_goal_id = gid;
@@ -443,14 +448,17 @@ struct NavigationEngine::Impl
       output.decision_goal_status = DecisionGoalStatus::Running;
     }
 
-    const bool has_valid_pose = input.has_odom && is_finite_vec(input.odom_map);
+    const bool has_valid_pose =
+        has_valid_calibration() && input.has_odom && is_finite_vec(input.odom_map);
     if (has_valid_pose)
     {
       current_pose_official = to_official(input.odom_map);
       output.has_sentry_pose = true;
       output.sentry_pose_official = current_pose_official;
 
-      if (!region_frozen)
+      // 到达入口进入已提交穿越（洞/起伏 SetFollow..SetRotor）后冻结区域；
+      // 洞外/起伏入口段不冻结，与 phase=2 时机及 27BT_UC 对齐。
+      if (!is_committed_crossing())
       {
         const int r = classify(profile, current_pose_official);
         if (r >= 0) current_region_idx = r;
@@ -460,10 +468,17 @@ struct NavigationEngine::Impl
     {
       current_pose_official = Vec2{std::numeric_limits<double>::quiet_NaN(),
                                    std::numeric_limits<double>::quiet_NaN()};
-      if (!region_frozen)
+      if (!is_committed_crossing())
       {
         current_region_idx = -1;
       }
+    }
+
+    // A 报无操作手目标时清去重记录（对齐 27BT_UC），避免下次同坐标被误判为重发。
+    if (input.referee_alive && !input.has_operator_target)
+    {
+      has_last_operator_xy = false;
+      last_operator_xy = Vec2{};
     }
 
     // 检查是否收到新操作手坐标（3 条同时成立才建/换人工任务）
@@ -471,7 +486,8 @@ struct NavigationEngine::Impl
         input.has_operator_target && is_finite_vec(input.operator_target_official))
     {
       const bool is_new =
-          !has_last_operator_xy || !same_coord(input.operator_target_official, last_operator_xy);
+          !has_last_operator_xy || input.operator_target_official.x != last_operator_xy.x ||
+          input.operator_target_official.y != last_operator_xy.y;
       if (is_new)
       {
         has_last_operator_xy = true;
@@ -486,6 +502,10 @@ struct NavigationEngine::Impl
         // 通道外直接打断旧普通导航；已提交穿越期间先暂存，出洞/出起伏后再切换
         if (!is_committed_crossing())
         {
+          if (crossing_stage == CrossingStage::None)
+          {
+            cancel_active_nav2_if_any();
+          }
           route_replan_needed = true;
         }
       }
@@ -615,10 +635,11 @@ struct NavigationEngine::Impl
       return BT::NodeStatus::SUCCESS;
     }
 
-    // 入口段（TunnelEntry / RoughEntry）且目标未变化时锁定当前通道，避免同段内每拍重选震荡
+    // 入口段（TunnelEntry / RoughEntry）且目标未变化、位姿仍有效时锁定当前通道，避免同段内每拍重选震荡
     if ((crossing_stage == CrossingStage::TunnelEntry ||
          crossing_stage == CrossingStage::RoughEntry) &&
         !route_replan_needed &&
+        is_finite_vec(current_pose_official) &&
         current_region_idx == last_routed_from_region &&
         active_target_region_idx == last_routed_to_region &&
         active_goal_kind == last_routed_goal_kind)
@@ -682,9 +703,6 @@ struct NavigationEngine::Impl
       active_crossing = planned_step;
       crossing_stage = CrossingStage::TunnelEntry;
     }
-    output.phase = (crossing_stage == CrossingStage::TunnelEntry)
-                       ? static_cast<uint8_t>(has_op_task ? NavPhase::Operator : NavPhase::Normal)
-                       : static_cast<uint8_t>(NavPhase::Tunnel);
     return BT::NodeStatus::SUCCESS;
   }
 
@@ -693,16 +711,12 @@ struct NavigationEngine::Impl
     if (!is_tunnel_stage()) return BT::NodeStatus::FAILURE;
     if (crossing_stage != CrossingStage::TunnelEntry)
     {
-      output.phase = static_cast<uint8_t>(NavPhase::Tunnel);
       return BT::NodeStatus::SUCCESS;  // 有记忆 Sequence 语义：已过阶段不重跑
     }
-    output.phase = static_cast<uint8_t>(has_op_task ? NavPhase::Operator : NavPhase::Normal);
     if (to_pose_succeeded_for_active())
     {
       active_nav2_goal_id = 0;
-      region_frozen = true;
       crossing_stage = CrossingStage::TunnelSetFollow;
-      output.phase = static_cast<uint8_t>(NavPhase::Tunnel);
       return BT::NodeStatus::SUCCESS;
     }
     if (active_nav2_goal_id == 0)
@@ -715,7 +729,6 @@ struct NavigationEngine::Impl
   BT::NodeStatus tunnel_set_follow()
   {
     if (!is_tunnel_stage()) return BT::NodeStatus::FAILURE;
-    output.phase = static_cast<uint8_t>(NavPhase::Tunnel);
     if (crossing_stage != CrossingStage::TunnelSetFollow) return BT::NodeStatus::SUCCESS;
     if (input.chassis_mode == ChassisMode::Follow)
     {
@@ -729,7 +742,6 @@ struct NavigationEngine::Impl
   BT::NodeStatus request_fold()
   {
     if (!is_tunnel_stage()) return BT::NodeStatus::FAILURE;
-    output.phase = static_cast<uint8_t>(NavPhase::Tunnel);
     if (crossing_stage != CrossingStage::TunnelFold) return BT::NodeStatus::SUCCESS;
     if (input.fold_state == FoldState::Folded)
     {
@@ -743,7 +755,6 @@ struct NavigationEngine::Impl
   BT::NodeStatus traverse_tunnel()
   {
     if (!is_tunnel_stage()) return BT::NodeStatus::FAILURE;
-    output.phase = static_cast<uint8_t>(NavPhase::Tunnel);
     if (crossing_stage != CrossingStage::TunnelTraverse) return BT::NodeStatus::SUCCESS;
     if (through_poses_succeeded_for_active())
     {
@@ -761,7 +772,6 @@ struct NavigationEngine::Impl
   BT::NodeStatus request_unfold()
   {
     if (!is_tunnel_stage()) return BT::NodeStatus::FAILURE;
-    output.phase = static_cast<uint8_t>(NavPhase::Tunnel);
     if (crossing_stage != CrossingStage::TunnelUnfold) return BT::NodeStatus::SUCCESS;
     if (input.fold_state == FoldState::Unfolded)
     {
@@ -775,7 +785,6 @@ struct NavigationEngine::Impl
   BT::NodeStatus tunnel_set_rotor()
   {
     if (!is_tunnel_stage()) return BT::NodeStatus::FAILURE;
-    output.phase = static_cast<uint8_t>(NavPhase::Tunnel);
     if (crossing_stage != CrossingStage::TunnelSetRotor) return BT::NodeStatus::SUCCESS;
     if (input.chassis_mode == ChassisMode::Rotor)
     {
@@ -789,7 +798,6 @@ struct NavigationEngine::Impl
   {
     if (crossing_stage != CrossingStage::TunnelSetRotor) return BT::NodeStatus::FAILURE;
     current_region_idx = active_crossing.exit_region_idx;
-    region_frozen = false;
     crossing_stage = CrossingStage::None;
     route_replan_needed = true;
     return BT::NodeStatus::SUCCESS;
@@ -806,7 +814,6 @@ struct NavigationEngine::Impl
 
   BT::NodeStatus prepare_rough()
   {
-    output.phase = static_cast<uint8_t>(has_op_task ? NavPhase::Operator : NavPhase::Normal);
     if (crossing_stage == CrossingStage::None)
     {
       active_crossing = planned_step;
@@ -818,12 +825,10 @@ struct NavigationEngine::Impl
   BT::NodeStatus navigate_rough_entry()
   {
     if (!is_rough_stage()) return BT::NodeStatus::FAILURE;
-    output.phase = static_cast<uint8_t>(has_op_task ? NavPhase::Operator : NavPhase::Normal);
     if (crossing_stage != CrossingStage::RoughEntry) return BT::NodeStatus::SUCCESS;
     if (to_pose_succeeded_for_active())
     {
       active_nav2_goal_id = 0;
-      region_frozen = true;
       crossing_stage = CrossingStage::RoughSetFollow;
       return BT::NodeStatus::SUCCESS;
     }
@@ -837,7 +842,6 @@ struct NavigationEngine::Impl
   BT::NodeStatus rough_set_follow()
   {
     if (!is_rough_stage()) return BT::NodeStatus::FAILURE;
-    output.phase = static_cast<uint8_t>(has_op_task ? NavPhase::Operator : NavPhase::Normal);
     if (crossing_stage != CrossingStage::RoughSetFollow) return BT::NodeStatus::SUCCESS;
     if (input.chassis_mode == ChassisMode::Follow)
     {
@@ -851,7 +855,6 @@ struct NavigationEngine::Impl
   BT::NodeStatus navigate_rough_exit()
   {
     if (!is_rough_stage()) return BT::NodeStatus::FAILURE;
-    output.phase = static_cast<uint8_t>(has_op_task ? NavPhase::Operator : NavPhase::Normal);
     if (crossing_stage != CrossingStage::RoughExit) return BT::NodeStatus::SUCCESS;
     if (to_pose_succeeded_for_active())
     {
@@ -869,7 +872,6 @@ struct NavigationEngine::Impl
   BT::NodeStatus rough_set_rotor()
   {
     if (!is_rough_stage()) return BT::NodeStatus::FAILURE;
-    output.phase = static_cast<uint8_t>(has_op_task ? NavPhase::Operator : NavPhase::Normal);
     if (crossing_stage != CrossingStage::RoughSetRotor) return BT::NodeStatus::SUCCESS;
     if (input.chassis_mode == ChassisMode::Rotor)
     {
@@ -883,7 +885,6 @@ struct NavigationEngine::Impl
   {
     if (crossing_stage != CrossingStage::RoughSetRotor) return BT::NodeStatus::FAILURE;
     current_region_idx = active_crossing.exit_region_idx;
-    region_frozen = false;
     crossing_stage = CrossingStage::None;
     route_replan_needed = true;
     return BT::NodeStatus::SUCCESS;
@@ -905,7 +906,6 @@ struct NavigationEngine::Impl
     }
     if (active_goal_kind == ActiveGoalKind::Operator)
     {
-      output.phase = static_cast<uint8_t>(NavPhase::Operator);
       if (to_pose_succeeded_for_active() && active_nav2_for_operator)
       {
         active_nav2_goal_id = 0;
@@ -917,9 +917,7 @@ struct NavigationEngine::Impl
         }
         return BT::NodeStatus::SUCCESS;
       }
-      const Vec2 desired_map = to_map(active_target_official);
-      if (active_nav2_goal_id == 0 || !active_nav2_for_operator ||
-          !same_coord(active_nav2_target_map, desired_map))
+      if (active_nav2_goal_id == 0 || !active_nav2_for_operator)
       {
         issue_to_pose(active_target_official, true, -1);
       }
@@ -927,7 +925,6 @@ struct NavigationEngine::Impl
     }
 
     // Decision 普通导航
-    output.phase = static_cast<uint8_t>(NavPhase::Normal);
     if (to_pose_succeeded_for_active() && !active_nav2_for_operator &&
         active_nav2_for_decision_pt == active_decision_point_id)
     {
@@ -947,14 +944,14 @@ struct NavigationEngine::Impl
       dec_final_id = -1;
       dec_waypoints.clear();
       dec_cursor = 0;
+      active_goal_kind = ActiveGoalKind::None;
+      active_decision_point_id = -1;
       route_replan_needed = true;
       return BT::NodeStatus::SUCCESS;
     }
 
-    const Vec2 desired_map = to_map(active_target_official);
     if (active_nav2_goal_id == 0 || active_nav2_for_operator ||
-        active_nav2_for_decision_pt != active_decision_point_id ||
-        !same_coord(active_nav2_target_map, desired_map))
+        active_nav2_for_decision_pt != active_decision_point_id)
     {
       issue_to_pose(active_target_official, false, active_decision_point_id);
     }
@@ -968,26 +965,25 @@ struct NavigationEngine::Impl
     // 人工占用且已到点等待 10s 或点不可达期间：phase 保持 3，不发 Nav2
     if (active_goal_kind == ActiveGoalKind::Operator)
     {
-      output.phase = static_cast<uint8_t>(NavPhase::Operator);
       return BT::NodeStatus::RUNNING;
     }
-    // 无目标或不可达跨区：不提交 Nav2 目标，phase 保持 0，决策 Action 保持 RUNNING
-    output.phase = static_cast<uint8_t>(NavPhase::Idle);
+    // 有活动决策目标但不可达或失定位时 phase 保持 1（对齐 27BT_UC），无目标时为 0；不提交 Nav2 目标，决策 Action 保持 RUNNING
     return BT::NodeStatus::RUNNING;
   }
 
   BT::NodeStatus standby()
   {
     cancel_active_nav2_if_any();
-    region_frozen = false;
     crossing_stage = CrossingStage::None;
     route_replan_needed = true;
     last_routed_from_region = -1;
     last_routed_to_region = -1;
     last_routed_goal_kind = ActiveGoalKind::None;
+    // 清掉当前段业务目标（对齐 27BT_UC Standby 清空 ex），phase 落回 Idle。
+    active_goal_kind = ActiveGoalKind::None;
+    active_decision_point_id = -1;
 
-    // 比赛不进行时清除人工任务与坐标去重记录
-    has_last_operator_xy = false;
+    // 比赛不进行时清除人工任务；坐标去重记录跨比赛保留（对齐 27BT_UC，只在 A 报无目标时清）。
     has_op_task = false;
     op_arrived = false;
     op_ooc_timing = false;
@@ -1005,7 +1001,6 @@ struct NavigationEngine::Impl
       current_dec_goal_id = 0;
     }
 
-    output.phase = static_cast<uint8_t>(NavPhase::Idle);
     return BT::NodeStatus::SUCCESS;
   }
 
@@ -1019,13 +1014,13 @@ struct NavigationEngine::Impl
 
   void register_nodes()
   {
-    factory.registerSimpleAction("ReadInputs", [this](BT::TreeNode&) { return read_inputs(); });
-    factory.registerSimpleCondition("MatchRunning", [this](BT::TreeNode&) { return match_running(); });
+    factory.registerSimpleAction("ReadNavInputs", [this](BT::TreeNode&) { return read_inputs(); });
+    factory.registerSimpleCondition("IsMatchRunning", [this](BT::TreeNode&) { return match_running(); });
     factory.registerSimpleAction("ObserveOperator", [this](BT::TreeNode&) { return observe_operator(); });
     factory.registerSimpleCondition("HasOperatorTask", [this](BT::TreeNode&) {
       return has_op_task ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;
     });
-    factory.registerSimpleCondition("OperatorClear10s",
+    factory.registerSimpleCondition("OperatorClearDue",
                                     [this](BT::TreeNode&) { return operator_clear_10s(); });
     factory.registerSimpleAction("ConsumeOperator", [this](BT::TreeNode&) { return consume_operator(); });
     factory.registerSimpleAction("SelectOperatorTarget",
@@ -1135,9 +1130,29 @@ NavigationOutput NavigationEngine::tick(const NavigationInput& input)
 {
   impl_->input = input;
   impl_->tree.tickOnce();
+  // phase 集中计算，与 27BT_UC 同步：到达洞口后已提交过洞 > 操作手 > 有目标 > 空闲
+  // （洞外前往入口 TunnelEntry 与起伏事务均不报 2，允许途中继续开火）。
+  if (impl_->is_committed_tunnel())
+    impl_->output.phase = static_cast<uint8_t>(NavPhase::Tunnel);
+  else if (impl_->has_op_task)
+    impl_->output.phase = static_cast<uint8_t>(NavPhase::Operator);
+  else if (impl_->active_goal_kind != Impl::ActiveGoalKind::None)
+    impl_->output.phase = static_cast<uint8_t>(NavPhase::Normal);
+  else
+    impl_->output.phase = static_cast<uint8_t>(NavPhase::Idle);
   return impl_->output;
 }
 
+bool NavigationEngine::calibration_enabled() const { return impl_->has_valid_calibration(); }
+double NavigationEngine::calibration_rotation_deg() const
+{
+  return impl_->profile.transform.rotation_deg;
+}
+std::optional<Vec2> NavigationEngine::map_to_official(Vec2 map) const
+{
+  if (!impl_->has_valid_calibration() || !is_finite_vec(map)) return std::nullopt;
+  return impl_->profile.transform.to_official(map);
+}
 int NavigationEngine::current_region_idx() const { return impl_->current_region_idx; }
 bool NavigationEngine::has_operator_task() const { return impl_->has_op_task; }
 bool NavigationEngine::in_committed_crossing() const { return impl_->is_committed_crossing(); }

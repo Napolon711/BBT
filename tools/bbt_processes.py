@@ -14,9 +14,9 @@ ROOT = Path(__file__).resolve().parents[1]
 NODE_NAMES = ("referee_executor_node", "aim_executor_node",
               "navigation_executor_node", "bbt_decide_node")
 ROS_NODE_NAMES = {
-    "referee_executor_node": "/bbt_referee_executor",
-    "aim_executor_node": "/bbt_aim_executor",
-    "navigation_executor_node": "/bbt_navigation_executor",
+    "referee_executor_node": "/referee_executor",
+    "aim_executor_node": "/aim_executor",
+    "navigation_executor_node": "/navigation_executor",
     "bbt_decide_node": "/bbt_decide",
 }
 READY_TOPICS = (

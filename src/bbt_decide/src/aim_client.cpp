@@ -16,6 +16,11 @@ std::atomic<std::uint64_t> next_request_id{static_cast<std::uint64_t>(
 AimClient::AimClient(rclcpp::Node& node)
 {
   intent_pub_ = node.create_publisher<Command>("/aim_executor/intent", aim_qos());
+  result_sub_ = node.create_subscription<Receipt>("/aim_executor/result", aim_qos(),
+      [this](Receipt::ConstSharedPtr receipt) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (command_ && submitted_ && command_->request_id == receipt->request_id) result_ = *receipt;
+      });
 }
 
 void AimClient::submit(int target_type, int target_id, bool fire, bool free_fire)
@@ -31,10 +36,16 @@ void AimClient::submit(int target_type, int target_id, bool fire, bool free_fire
     command.fire = fire;
     command.free_fire = free_fire;
     command_ = command;
+    result_.reset();
+    submitted_ = false;
   }
-  // 每拍重发当前意图：订阅者计数只能证明有任意订阅者匹配，不能证明 C 已收到。
-  // C 按 request_id 幂等，同一请求的重复投递不会重新打开它已完成的 20 ms 重传流程。
-  if (intent_pub_->get_subscription_count() == 0) return;
+  // 订阅者计数只能证明有任意订阅者匹配，不能证明 C 已收到；未收到回执前按 100 ms 节流补发，
+  // 收到回执后停止重发，避免重复投递触发 C 连续补发回执。
+  if (result_.has_value() || intent_pub_->get_subscription_count() == 0) return;
+  const auto now = std::chrono::steady_clock::now();
+  if (submitted_ && (now - last_sent_) < std::chrono::milliseconds(100)) return;
   intent_pub_->publish(*command_);
+  submitted_ = true;
+  last_sent_ = now;
 }
 }  // namespace bbt_decide

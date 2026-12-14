@@ -150,12 +150,12 @@ void test_routing_uc_tunnel_and_rough()
 void test_tunnel_transaction_and_commit_lock()
 {
   auto prof = load_uc(true);
-  // 设一个非平凡相似变换，验证 odom_map -> sentry_pose_official 和官方坐标 -> map_target
+  // 设一个非平凡相似变换（map -> official），验证 odom_map -> sentry_pose_official 和官方坐标 -> map_target
   prof.transform.present = true;
   prof.transform.scale = 1.0;
   prof.transform.rotation_deg = 90.0;
   prof.transform.translation = {10.0, 0.0};
-  // official (x, y) -> map (10 - y, x)
+  // map (x, y) -> official (10 - y, x)
 
   NavigationEngine engine(prof, true);
   std::string err;
@@ -164,11 +164,11 @@ void test_tunnel_transaction_and_commit_lock()
   // 提交去 mid 的点 28（在 UC 过洞表里）
   CHECK(engine.submit_decision_goal(28, {}, err));
 
-  // 起点在 own_low，靠近 own_road_tunnel：official (8.0, 3.5) -> map (6.5, 8.0)
-  auto in = make_base_input(0.0, {6.5, 8.0});
+  // 起点在 own_low，靠近 own_road_tunnel：official (8.0, 3.5) <- map (3.5, 2.0)
+  auto in = make_base_input(0.0, {3.5, 2.0});
   auto out = engine.tick(in);
   CHECK(out.has_sentry_pose && near(out.sentry_pose_official, {8.0, 3.5}));
-  CHECK(out.phase == static_cast<uint8_t>(NavPhase::Normal));  // 洞外前往入口段尚未提交穿越，保持 Normal 允许自由开火
+  CHECK(out.phase == static_cast<uint8_t>(NavPhase::Normal));  // 洞外前往入口段尚未入洞，保持 Normal 允许开火（到达入口进 SetFollow 后才报 2）
   CHECK(out.start_nav2_to_pose.has_value());
   CHECK(!engine.in_committed_crossing());
 
@@ -236,7 +236,7 @@ void test_tunnel_transaction_and_commit_lock()
   CHECK(out.start_nav2_to_pose.has_value());
 }
 
-// 3. 起伏事务（不折叠、不调 NavigateThroughPoses、phase=1）
+// 3. 起伏事务（不折叠、不调 NavigateThroughPoses、不报 phase=2，对齐 27BT_UC 与设计文档）
 void test_rough_crossing_transaction()
 {
   const auto prof = load_uc(false);
@@ -247,7 +247,7 @@ void test_rough_crossing_transaction()
   in.operator_target_official = {11.0, 4.0};   // mid
 
   auto out = engine.tick(in);
-  CHECK(out.phase == static_cast<uint8_t>(NavPhase::Operator));  // 人工占用中
+  CHECK(out.phase == static_cast<uint8_t>(NavPhase::Operator));  // 起伏不报 phase=2，操作手接管中报 phase=3
   CHECK(out.start_nav2_to_pose.has_value());
   CHECK(near(out.start_nav2_to_pose->target_map, {4.21, 1.05}));  // own_road_bumps 入侧
   const uint64_t entry_gid = out.start_nav2_to_pose->goal_id;
@@ -378,10 +378,13 @@ void test_operator_takeover_waypoints_and_unsupported()
   out = engine.tick(in);
   CHECK(out.decision_goal_status == DecisionGoalStatus::Succeeded);
   CHECK(out.finished_decision_target_id == 302);
+  CHECK(out.phase == static_cast<uint8_t>(NavPhase::Idle));
 
-  // 不可达跨区目标：不发 Nav2 请求，phase=0，决策 Action 保持 RUNNING
+  // 不可达跨区目标：不发 Nav2 请求，phase=1（有决策目标，对齐 27BT_UC），决策 Action 保持 RUNNING
   Profile disconnected;
   disconnected.name = "DISC";
+  disconnected.enable_official_to_map_calibration = true;
+  disconnected.transform.present = true;
   disconnected.regions.push_back(Region{"R1", {{{0, 0}, {5, 0}, {5, 5}, {0, 5}}}});
   disconnected.regions.push_back(Region{"R2", {{{10, 0}, {15, 0}, {15, 5}, {10, 5}}}});
   disconnected.tables[0].points.push_back(Point{1, Property::Home, {2, 2}, "R1"});
@@ -390,7 +393,7 @@ void test_operator_takeover_waypoints_and_unsupported()
   CHECK(disc_engine.submit_decision_goal(2, {}, err));
   auto din = make_base_input(0.0, {2.0, 2.0});
   auto dout = disc_engine.tick(din);
-  CHECK(dout.phase == static_cast<uint8_t>(NavPhase::Idle));
+  CHECK(dout.phase == static_cast<uint8_t>(NavPhase::Normal));
   CHECK(!dout.start_nav2_to_pose.has_value());
   CHECK(!dout.start_nav2_through_poses.has_value());
   CHECK(dout.decision_goal_status == DecisionGoalStatus::Running);
@@ -439,6 +442,7 @@ void test_goal_isolation_entry_safety_and_plain_config()
     CHECK(out.decision_goal_status == DecisionGoalStatus::Succeeded);
     CHECK(out.succeeded_decision_goal_id == g2);
     CHECK(out.finished_decision_target_id == 302);
+    CHECK(out.phase == static_cast<uint8_t>(NavPhase::Idle));
   }
 
   // 5.2 过洞入口段（TunnelEntry）：轻微偏移不重选洞；切回同区点或取消时不穿透 CompleteTunnel
@@ -453,7 +457,7 @@ void test_goal_isolation_entry_safety_and_plain_config()
     auto in = make_base_input(0.0, {8.0, 3.0});
     auto out = engine.tick(in);
     CHECK(engine.current_region_idx() == r_own_low);
-    CHECK(out.phase == static_cast<uint8_t>(NavPhase::Normal));
+    CHECK(out.phase == static_cast<uint8_t>(NavPhase::Normal));  // 洞外前往入口段保持 Normal 允许开火
     CHECK(out.start_nav2_to_pose.has_value());
     const Vec2 chosen_entry = out.start_nav2_to_pose->target_map;
 
@@ -504,6 +508,8 @@ void test_goal_isolation_entry_safety_and_plain_config()
   {
     Profile plain;
     plain.name = "PLAIN";
+    plain.enable_official_to_map_calibration = true;
+    plain.transform.present = true;
     plain.regions.push_back(Region{"low", {{{0, 0}, {10, 0}, {10, 10}, {0, 10}}}});
     plain.regions.push_back(Region{"high", {{{10, 0}, {20, 0}, {20, 10}, {10, 10}}}});
     plain.regions.push_back(Region{"far", {{{20, 0}, {30, 0}, {30, 10}, {20, 10}}}});
@@ -526,14 +532,14 @@ void test_goal_isolation_entry_safety_and_plain_config()
     CHECK(engine.submit_decision_goal(3, {}, err));
     in.now_sec = 0.05;
     out = engine.tick(in);
-    CHECK(out.phase == static_cast<uint8_t>(NavPhase::Idle));
+    CHECK(out.phase == static_cast<uint8_t>(NavPhase::Normal));  // 有决策目标（不可达）phase=1
     CHECK(!out.start_nav2_to_pose.has_value());
     CHECK(out.decision_goal_status == DecisionGoalStatus::Canceled);
     CHECK(out.canceled_decision_goal_id == g2);
 
     in.now_sec = 0.10;
     out = engine.tick(in);
-    CHECK(out.phase == static_cast<uint8_t>(NavPhase::Idle));
+    CHECK(out.phase == static_cast<uint8_t>(NavPhase::Normal));  // 有决策目标（不可达）phase=1
     CHECK(!out.start_nav2_to_pose.has_value());
     CHECK(out.decision_goal_status == DecisionGoalStatus::Running);
   }
@@ -582,7 +588,8 @@ void test_referee_alive_ooc_operator_unsupported_and_invalid_odom()
     CHECK(!engine.has_operator_task());
   }
 
-  // 6.2 普通导航去自主点途中，操作手点击公共边/场外不可达点（classify == -1）时必须立即取消旧 Nav2
+  // 6.2 普通导航去自主点途中，操作手点击场外不可达点（classify == -1）时必须立即取消旧 Nav2。
+  // 全覆盖分层后场内公共边也有唯一区域（不再 -1），不可达只剩场外点。
   {
     const auto prof = load_uc(false);
     NavigationEngine engine(prof, false);
@@ -596,7 +603,7 @@ void test_referee_alive_ooc_operator_unsupported_and_invalid_odom()
 
     in.now_sec = 0.5;
     in.has_operator_target = true;
-    in.operator_target_official = {6.344, 1.0};  // own_low 与 mid 的公共边，classify == -1
+    in.operator_target_official = {-1.0, 1.0};  // 场外，classify == -1
     out = engine.tick(in);
     CHECK(engine.has_operator_task());
     CHECK(out.cancel_nav2_goal);
@@ -626,10 +633,74 @@ void test_referee_alive_ooc_operator_unsupported_and_invalid_odom()
     CHECK(engine.current_region_idx() == -1);
     CHECK(out.cancel_nav2_goal);
     CHECK(engine.active_nav2_goal_id() == 0);
-    CHECK(out.phase == static_cast<uint8_t>(NavPhase::Idle));
+    CHECK(out.phase == static_cast<uint8_t>(NavPhase::Normal));  // 失定位但决策目标仍在 phase=1
   }
 }
 
+// 非平凡相似变换与阵营无关：B 引擎不做蓝方镜像，红蓝两局共用同一份标定变换。
+void test_calibration_transform_team_independent()
+{
+  auto prof = load_uc(false);
+  prof.enable_official_to_map_calibration = true;
+  prof.transform.present = true;
+  prof.transform.scale = 1.025;
+  prof.transform.rotation_deg = 31.0;
+  prof.transform.translation = {1.0, 1.0};
+  NavigationEngine engine(prof, false);
+  std::string err;
+  CHECK(engine.submit_decision_goal(100, {}, err));  // home，己方系 (2.61, 1.52)
+
+  const Vec2 expected_map = prof.transform.to_map({2.61, 1.52});
+  CHECK(near(prof.transform.to_official(expected_map), {2.61, 1.52}));
+  auto in = make_base_input(0.0, expected_map);
+  auto out = engine.tick(in);
+  CHECK(out.has_sentry_pose);
+  CHECK(near(out.sentry_pose_official, {2.61, 1.52}));
+  CHECK(out.start_nav2_to_pose.has_value());
+  CHECK(near(out.start_nav2_to_pose->target_map, expected_map));
+}
+
+// 7. 未标定门控（enable_official_to_map_calibration=false）与微米级操作手新坐标立即取消重发
+void test_uncalibrated_calibration_gate_and_operator_micro_change()
+{
+  // 7.1 enable_official_to_map_calibration=false 时未标定硬停车
+  {
+    auto prof = load_uc(false);
+    prof.enable_official_to_map_calibration = false;
+    NavigationEngine engine(prof, false);
+    CHECK(!engine.calibration_enabled());
+    CHECK(!engine.map_to_official({2.61, 1.52}).has_value());
+
+    std::string err;
+    CHECK(engine.submit_decision_goal(100, {}, err));
+    auto in = make_base_input(0.0, {2.61, 1.52});
+    auto out = engine.tick(in);
+    CHECK(!out.has_sentry_pose);
+    CHECK(engine.current_region_idx() == -1);
+    CHECK(!out.start_nav2_to_pose.has_value());
+    CHECK(out.decision_goal_status == DecisionGoalStatus::Running);
+    CHECK(out.phase == static_cast<uint8_t>(NavPhase::Normal));
+  }
+
+  // 7.2 普通人工导航途中收到微小变化（< 1e-6 m）的新操作手坐标：立即取消旧 Nav2 并下发新目标
+  {
+    const auto prof = load_uc(false);
+    NavigationEngine engine(prof, false);
+    auto in = make_base_input(0.0, {2.61, 1.52});
+    in.has_operator_target = true;
+    in.operator_target_official = {5.0, 5.0};
+    auto out = engine.tick(in);
+    CHECK(out.start_nav2_to_pose.has_value());
+    const uint64_t first_gid = out.start_nav2_to_pose->goal_id;
+
+    in.now_sec = 0.05;
+    in.operator_target_official = {5.0 + 1e-7, 5.0};
+    out = engine.tick(in);
+    CHECK(out.cancel_nav2_goal);
+    CHECK(out.start_nav2_to_pose.has_value());
+    CHECK(out.start_nav2_to_pose->goal_id != first_gid);
+  }
+}
 }  // namespace
 
 int main()
@@ -640,5 +711,7 @@ int main()
   test_operator_takeover_waypoints_and_unsupported();
   test_goal_isolation_entry_safety_and_plain_config();
   test_referee_alive_ooc_operator_unsupported_and_invalid_odom();
+  test_calibration_transform_team_independent();
+  test_uncalibrated_calibration_gate_and_operator_micro_change();
   std::cout << "navigation engine tests passed\n";
 }

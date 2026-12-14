@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -165,7 +166,56 @@ PointTable parse_table(const YAML::Node& node, const std::string& where)
   return table;
 }
 
-Profile parse_profile(const YAML::Node& node, const std::string& name)
+// 加载 27BT_UC 式区域分区文件：区域名表 + 全覆盖 coverage_layers + 场地尺寸。
+// 层多边形以红半模板存放，镜像命中取 mirror_region；按 order 升序 stable_sort。
+void load_region_partition(const std::string& path, Profile& profile, const std::string& where)
+{
+  YAML::Node doc;
+  try
+  {
+    doc = YAML::LoadFile(path);
+  }
+  catch (const YAML::Exception& e)
+  {
+    fail(where + " 的 region_partition", std::string("读不了分区文件 ") + path + "：" + e.what());
+  }
+  if (const YAML::Node fieldnode = doc["field"])
+  {
+    if (const YAML::Node w = fieldnode["width"]) profile.field_width = as_double(w, where + " 的 field.width");
+    if (const YAML::Node h = fieldnode["height"]) profile.field_height = as_double(h, where + " 的 field.height");
+  }
+  if (profile.field_width <= 0.0 || profile.field_height <= 0.0)
+    fail(where + " 的 field", "width 和 height 必须大于 0");
+  const YAML::Node regions = doc["regions"];
+  if (!regions || !regions.IsSequence() || regions.size() == 0)
+    fail(where + " 的 region_partition", "分区文件缺少 regions 名称表");
+  for (const auto& item : regions)
+  {
+    Region region;
+    region.name = as_string(field(item, "name", where + " 的分区区域", ""), where + " 的分区区域 name");
+    profile.regions.push_back(region);
+  }
+  const YAML::Node layers = doc["coverage_layers"];
+  if (!layers || !layers.IsSequence() || layers.size() == 0)
+    fail(where + " 的 region_partition", "分区文件缺少 coverage_layers");
+  for (const auto& item : layers)
+  {
+    const std::string at = where + " 的一个 coverage_layer";
+    CoverageLayer layer;
+    try { layer.order = field(item, "order", at, "").as<int>(); }
+    catch (const YAML::Exception&) { fail(at + " 的 order", "应当是整数"); }
+    layer.region = as_string(field(item, "region", at, ""), at + " 的 region");
+    layer.mirror_region = as_string(field(item, "mirror_region", at, ""), at + " 的 mirror_region");
+    const YAML::Node polygons = field(item, "polygons", at, "");
+    if (!polygons.IsSequence() || polygons.size() == 0) fail(at + " 的 polygons", "至少要有一个多边形");
+    for (const auto& polygon : polygons) layer.polygons.push_back(as_polygon(polygon, at + " 的一个多边形"));
+    profile.coverage_layers.push_back(std::move(layer));
+  }
+  std::stable_sort(profile.coverage_layers.begin(), profile.coverage_layers.end(),
+                   [](const CoverageLayer& a, const CoverageLayer& b) { return a.order < b.order; });
+}
+
+Profile parse_profile(const YAML::Node& node, const std::string& name, const std::string& base_dir)
 {
   Profile profile;
   profile.name = name;
@@ -214,7 +264,13 @@ Profile parse_profile(const YAML::Node& node, const std::string& name)
   profile.enable_base_gain = as_bool(field(node, "enable_base_gain", where, rule2), where + " 的 enable_base_gain");
   profile.enable_fortress_gain = as_bool(field(node, "enable_fortress_gain", where, rule2), where + " 的 enable_fortress_gain");
 
-  if (const YAML::Node regions = node["regions"])
+  if (const YAML::Node partition = node["region_partition"])
+  {
+    const std::string rel = as_string(partition, where + " 的 region_partition");
+    const std::string path = base_dir.empty() ? rel : (std::filesystem::path(base_dir) / rel).string();
+    load_region_partition(path, profile, where);
+  }
+  else if (const YAML::Node regions = node["regions"])
   {
     if (!regions.IsSequence()) fail(where + " 的 regions", "应当是区域的列表");
     for (const auto& item : regions)
@@ -431,16 +487,17 @@ bool Similarity::valid() const
 
 Vec2 Similarity::to_map(Vec2 official) const
 {
-  const double theta = rotation_deg * kPi / 180.0, c = std::cos(theta), s = std::sin(theta);
-  return {scale * (c * official.x - s * official.y) + translation.x,
-          scale * (s * official.x + c * official.y) + translation.y};
+  const double theta = -rotation_deg * kPi / 180.0, c = std::cos(theta), s = std::sin(theta);
+  const double x = (official.x - translation.x) / scale;
+  const double y = (official.y - translation.y) / scale;
+  return {c * x - s * y, s * x + c * y};
 }
 
 Vec2 Similarity::to_official(Vec2 map) const
 {
-  const double theta = -rotation_deg * kPi / 180.0, c = std::cos(theta), s = std::sin(theta);
-  const double x = (map.x - translation.x) / scale, y = (map.y - translation.y) / scale;
-  return {c * x - s * y, s * x + c * y};
+  const double theta = rotation_deg * kPi / 180.0, c = std::cos(theta), s = std::sin(theta);
+  return {scale * (c * map.x - s * map.y) + translation.x,
+          scale * (s * map.x + c * map.y) + translation.y};
 }
 
 const PointTable& table(const Profile& profile, bool enable_tunnel)
@@ -455,8 +512,39 @@ int region_index(const Profile& profile, const std::string& name)
   return -1;
 }
 
+// 与 27BT_UC navigation_core 的 inside() 一致的奇偶射线法（压边结果不保证）。
+bool layer_inside(const std::vector<Vec2>& poly, Vec2 p)
+{
+  bool in = false;
+  for (size_t i = 0, j = poly.size() - 1; i < poly.size(); j = i++)
+  {
+    const Vec2& a = poly[i];
+    const Vec2& b = poly[j];
+    if (((a.y > p.y) != (b.y > p.y)) &&
+        (p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x))
+      in = !in;
+  }
+  return in;
+}
+
 int classify(const Profile& profile, Vec2 point)
 {
+  if (!profile.coverage_layers.empty())
+  {
+    int found = -1;
+    const Vec2 mirrored{profile.field_width - point.x, profile.field_height - point.y};
+    for (const auto& layer : profile.coverage_layers)
+    {
+      const int region = region_index(profile, layer.region);
+      const int mirror = region_index(profile, layer.mirror_region);
+      for (const auto& polygon : layer.polygons)
+      {
+        if (layer_inside(polygon, point)) found = region;
+        if (layer_inside(polygon, mirrored)) found = mirror;
+      }
+    }
+    return found;
+  }
   int found = -1;
   for (size_t k = 0; k < profile.regions.size(); ++k)
   {
@@ -511,25 +599,44 @@ bool validate_profile(const Profile& profile, bool enable_tunnel, std::string& e
     if (homes != 1) return reject(3, "应当恰好一个 home 点，现在有 " + std::to_string(homes) + " 个");
   }
 
-  // 第 4 条：区域多边形合法、不同区域不重叠；每个点落在自己写的 region 里。
+  // 第 4 条：区域几何合法；每个点落在自己写的 region 里。
   {
     std::set<std::string> names;
     for (const auto& region : profile.regions)
-    {
       if (!names.insert(region.name).second) return reject(4, "区域名 " + region.name + " 重复");
-      for (const auto& polygon : region.polygons)
+
+    if (profile.coverage_layers.empty())
+    {
+      for (const auto& region : profile.regions)
+        for (const auto& polygon : region.polygons)
+        {
+          if (polygon.size() < 3) return reject(4, "区域 " + region.name + " 有多边形少于 3 个顶点");
+          if (area(polygon) <= kEps) return reject(4, "区域 " + region.name + " 有面积为 0 的多边形");
+          if (self_intersects(polygon)) return reject(4, "区域 " + region.name + " 有多边形自己交叉");
+        }
+      for (size_t a = 0; a < profile.regions.size(); ++a)
+        for (size_t b = a + 1; b < profile.regions.size(); ++b)
+          for (const auto& pa : profile.regions[a].polygons)
+            for (const auto& pb : profile.regions[b].polygons)
+              if (interiors_overlap(pa, pb))
+                return reject(4, "区域 " + profile.regions[a].name + " 和 " + profile.regions[b].name + " 的多边形重叠");
+    }
+    else
+    {
+      // 全覆盖分层：层按设计相互重叠（后层覆盖前层），不查互斥；只查层多边形合法与区域名存在。
+      for (const auto& layer : profile.coverage_layers)
       {
-        if (polygon.size() < 3) return reject(4, "区域 " + region.name + " 有多边形少于 3 个顶点");
-        if (area(polygon) <= kEps) return reject(4, "区域 " + region.name + " 有面积为 0 的多边形");
-        if (self_intersects(polygon)) return reject(4, "区域 " + region.name + " 有多边形自己交叉");
+        if (region_index(profile, layer.region) < 0) return reject(4, "层 region " + layer.region + " 不存在");
+        if (region_index(profile, layer.mirror_region) < 0)
+          return reject(4, "层 mirror_region " + layer.mirror_region + " 不存在");
+        for (const auto& polygon : layer.polygons)
+        {
+          if (polygon.size() < 3) return reject(4, "层 " + layer.region + " 有多边形少于 3 个顶点");
+          if (area(polygon) <= kEps) return reject(4, "层 " + layer.region + " 有面积为 0 的多边形");
+          if (self_intersects(polygon)) return reject(4, "层 " + layer.region + " 有多边形自己交叉");
+        }
       }
     }
-    for (size_t a = 0; a < profile.regions.size(); ++a)
-      for (size_t b = a + 1; b < profile.regions.size(); ++b)
-        for (const auto& pa : profile.regions[a].polygons)
-          for (const auto& pb : profile.regions[b].polygons)
-            if (interiors_overlap(pa, pb))
-              return reject(4, "区域 " + profile.regions[a].name + " 和 " + profile.regions[b].name + " 的多边形重叠");
     for (const auto& point : selected.points)
     {
       const int index = region_index(profile, point.region);
@@ -539,17 +646,22 @@ bool validate_profile(const Profile& profile, bool enable_tunnel, std::string& e
     }
   }
 
-  // 第 5 条：洞、起伏通道两侧的 region 存在且不同；直接跨区里的 region 存在。
+  // 第 5 条：洞、起伏通道 id 非空且不重复，两侧的 region 存在且不同；直接跨区里的 region 存在。
   for (const auto& crossings : {&selected.tunnels, &selected.rough_crossings})
+  {
+    std::set<std::string> crossing_ids;
     for (const auto& crossing : *crossings)
     {
+      if (crossing.id.empty()) return reject(5, "通道 id 不能为空");
       const std::string name = name_of(crossing);
+      if (!crossing_ids.insert(crossing.id).second) return reject(5, name + " 的 id 重复");
       const int first = region_index(profile, crossing.align[0].region);
       const int second = region_index(profile, crossing.align[1].region);
       if (first < 0) return reject(5, name + " 第一个对正点的 region " + crossing.align[0].region + " 不存在");
       if (second < 0) return reject(5, name + " 第二个对正点的 region " + crossing.align[1].region + " 不存在");
       if (first == second) return reject(5, name + " 两侧是同一个区域 " + crossing.align[0].region);
     }
+  }
   for (const auto& pair : selected.direct_region_pairs)
   {
     if (region_index(profile, pair.first) < 0) return reject(5, "直接跨区里的区域 " + pair.first + " 不存在");
@@ -606,7 +718,8 @@ bool load_maps(const std::string& path, const std::string& map_type, bool enable
               "（map_type 只能是 UC、UL、unofficial_mystery）";
       return false;
     }
-    Profile parsed = parse_profile(node, map_type);
+    const std::string base_dir = std::filesystem::path(path).parent_path().string();
+    Profile parsed = parse_profile(node, map_type, base_dir);
     if (!validate_profile(parsed, enable_tunnel, error)) return false;
     profile = std::move(parsed);
     return true;

@@ -1,6 +1,7 @@
 // 地图库的单元测试：加载 maps.yaml 的 UC 两张表，并逐条触发设计文档 4.2 节的 8 条加载检查。
 #include <cmath>
-#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -25,18 +26,35 @@ std::string read_file(const std::string& path)
 
 const std::string original = read_file(std::string(SRC_DIR) + "/config/maps.yaml");
 
-// 把改过的 YAML 写进临时文件再加载。
+struct TempDirGuard
+{
+  std::filesystem::path path;
+  ~TempDirGuard()
+  {
+    if (!path.empty())
+    {
+      std::error_code ec;
+      std::filesystem::remove_all(path, ec);
+    }
+  }
+};
+
+// 把改过的 YAML 写进 /tmp 临时目录再加载；目录内软链 geometry/ 到真源，
+// 避免污染源码树且让 region_partition 的相对路径（geometry/...）仍能解析。
 bool load_text(const std::string& text, const std::string& map_type, bool enable_tunnel,
                Profile& profile, std::string& error)
 {
-  char name[] = "/tmp/bbt_map_XXXXXX";
-  const int fd = mkstemp(name);
-  CHECK(fd >= 0);
-  close(fd);
-  { std::ofstream out(name); out << text; }
-  const bool ok = load_maps(name, map_type, enable_tunnel, profile, error);
-  std::remove(name);
-  return ok;
+  const std::string tmpl = "/tmp/bbt_map_test_XXXXXX";
+  std::vector<char> dir(tmpl.begin(), tmpl.end());
+  dir.push_back('\0');
+  char* created = mkdtemp(dir.data());
+  CHECK(created != nullptr);
+  TempDirGuard guard{std::filesystem::path(created)};
+  std::filesystem::create_symlink(std::filesystem::path(SRC_DIR) / "config" / "geometry",
+                                  guard.path / "geometry");
+  const std::filesystem::path yaml_path = guard.path / "maps.yaml";
+  { std::ofstream out(yaml_path); out << text; }
+  return load_maps(yaml_path.string(), map_type, enable_tunnel, profile, error);
 }
 
 // 要求被替换的片段在文件里只出现一次，免得改错表。
@@ -77,8 +95,6 @@ const std::string kTunnelHome =
     "        points:\n"
     "          - {id: 100, property: home, xy: [2.61, 1.52], region: own_low}   # 补给区\n"
     "          - {id: 28,";
-const std::string kOwnLowStrip =
-    "          - [[8.82, 2.24], [8.82, 2.09], [6.344, 2.09], [6.344, 2.24], [7.612, 2.24]]\n";
 const std::string kSamples =
     "      tunnel_center_samples: []              # 可选，离线标定工具的输入；一条记录含 tunnel、official_center_xy、field_map_center_xy\n";
 const std::string kTransform = "      transform: {scale: 1.0, rotation_deg: 0.0, translation: [0.0, 0.0]}\n";
@@ -101,14 +117,14 @@ void uc_tunnel_table_loads()
   CHECK(profile.tunnel_center_samples.empty());
 
   std::vector<std::string> names;
-  size_t polygons = 0;
   for (const Region& region : profile.regions)
   {
     names.push_back(region.name);
-    polygons += region.polygons.size();
   }
-  CHECK(names == (std::vector<std::string>{"mid", "own_low", "own_high", "enemy_low", "enemy_high"}));
-  CHECK(polygons == 14);
+  // 区域名表来自分区文件 regions 的顺序；多边形在 coverage_layers 里（红半模板 + 镜像）。
+  CHECK(names == (std::vector<std::string>{"own_low", "own_high", "mid", "enemy_low", "enemy_high"}));
+  CHECK(profile.coverage_layers.size() == 8);
+  CHECK(profile.field_width == 28.0 && profile.field_height == 15.0);
 
   const PointTable& table_ = table(profile, true);
   std::vector<int> ids;
@@ -143,7 +159,7 @@ void uc_tunnel_table_loads()
   CHECK(classify(profile, {14.5, 12.915}) == mid);
   CHECK(classify(profile, {13.5, 2.09}) == mid);
   CHECK(classify(profile, {14, 7.5}) == mid);          // 场心
-  CHECK(classify(profile, {6.344, 1.0}) == -1);        // own_low 和 mid 的公共边
+  CHECK(classify(profile, {6.344, 1.0}) >= 0);         // 全覆盖：公共边也有唯一区域（不再 -1）
   CHECK(classify(profile, {-0.01, 2}) == -1);          // 场外
   CHECK(classify(profile, {0, 0}) == own_low);         // 只属于一个区域的角
   CHECK(classify(profile, {2.61, 1.52}) == own_low);
@@ -216,34 +232,83 @@ void rule_3()
 
 void rule_4()
 {
-  // 点不在它写的 region 里
+  // 点不在它写的 region 里（点表 + 分层判区）。
   expect_rejected(replace_once(original, "- {id: 40, property: patrol, xy: [15.4, 4.45], region: mid}",
                                           "- {id: 40, property: patrol, xy: [15.4, 4.45], region: own_low}"), true, 4);
-  // 点写了个不存在的 region
+  // 点写了个不存在的 region。
   expect_rejected(replace_once(original, "- {id: 40, property: patrol, xy: [15.4, 4.45], region: mid}",
                                           "- {id: 40, property: patrol, xy: [15.4, 4.45], region: hill}"), true, 4);
-  // 点落在两个区域的公共边上
-  expect_rejected(replace_once(original, "- {id: 40, property: patrol, xy: [15.4, 4.45], region: mid}",
-                                          "- {id: 40, property: patrol, xy: [6.344, 1.0], region: mid}"), true, 4);
-  // 区域名重复
-  expect_rejected(replace_once(original, "      - name: own_high   # 己方高地侧\n", "      - name: mid   # 己方高地侧\n"), true, 4);
-  // own_low 里多了一块压在 mid 上的多边形
-  expect_rejected(replace_once(original, kOwnLowStrip,
-      kOwnLowStrip + "          - [[12, 6], [12.5, 6], [12.5, 6.5], [12, 6.5]]\n"), true, 4);
-  // 自己交叉的多边形
-  expect_rejected(replace_once(original, kOwnLowStrip,
-      "          - [[8.82, 2.24], [6.344, 2.09], [8.82, 2.09], [6.344, 2.24]]\n"), true, 4);
-  // 面积为 0
-  expect_rejected(replace_once(original, kOwnLowStrip, "          - [[8, 2], [8.5, 2], [9, 2]]\n"), true, 4);
-  // 完全重合的多边形（共用全部顶点和边）也必须判重叠
-  expect_rejected(replace_once(original,
-      "      - name: own_high   # 己方高地侧\n        polygons:\n",
-      "      - name: own_high   # 己方高地侧\n        polygons:\n          - [[8.82, 2.24], [8.82, 2.09], [6.344, 2.09], [6.344, 2.24], [7.612, 2.24]]\n"), true, 4);
-  // 只贴着边不算重叠：原文件里 own_low 的窄条和 mid 的大多边形共用 y = 2.09 那条边，上面的加载成功已经说明这一点。
+
+  // 分层模型的几何校验：改解析好的 profile 再 validate_profile。
+  Profile profile;
+  std::string error;
+  CHECK(load_maps(std::string(SRC_DIR) + "/config/maps.yaml", "UC", true, profile, error));
+  const auto rejects4 = [&](Profile p) {
+    std::string err;
+    CHECK(!validate_profile(p, true, err));
+    CHECK(err.find("第 4 条") != std::string::npos);
+  };
+  // 区域名重复。
+  { Profile p = profile; p.regions.push_back(p.regions.front()); rejects4(std::move(p)); }
+  // 层 region / mirror_region 名不存在。
+  { Profile p = profile; p.coverage_layers[0].region = "hill"; rejects4(std::move(p)); }
+  { Profile p = profile; p.coverage_layers[0].mirror_region = "hill"; rejects4(std::move(p)); }
+  // 顶点少于 3。
+  { Profile p = profile; p.coverage_layers[0].polygons[0] = {{0, 0}, {1, 1}}; rejects4(std::move(p)); }
+  // 面积为 0。
+  { Profile p = profile; p.coverage_layers[0].polygons[0] = {{0, 0}, {1, 0}, {2, 0}}; rejects4(std::move(p)); }
+  // 自交叉（蝴蝶结， shoelace 面积也为 0）。
+  { Profile p = profile; p.coverage_layers[0].polygons[0] = {{0, 0}, {2, 2}, {2, 0}, {0, 2}}; rejects4(std::move(p)); }
+  // 层相互重叠是设计允许的（后层覆盖前层）：原 profile 能过加载已经说明这一点。
+}
+
+// 旧的内联区域模型（coverage_layers 为空）仍按公共边 -1 语义工作，供未填分区地图使用。
+void legacy_inline_classify()
+{
+  Profile p;
+  p.regions.push_back({"a", {{{0, 0}, {2, 0}, {2, 2}, {0, 2}}}});
+  p.regions.push_back({"b", {{{2, 0}, {4, 0}, {4, 2}, {2, 2}}}});
+  CHECK(p.coverage_layers.empty());
+  CHECK(classify(p, {1, 1}) == 0);
+  CHECK(classify(p, {3, 1}) == 1);
+  CHECK(classify(p, {2, 1}) == -1);   // 公共边：旧模型返 -1
+  CHECK(classify(p, {5, 1}) == -1);   // 场外
+}
+
+// 全覆盖 + 镜像对称：UC 分层判区与 27BT_UC 分区同构。
+void coverage_grid_and_mirror()
+{
+  Profile profile;
+  std::string error;
+  CHECK(load_maps(std::string(SRC_DIR) + "/config/maps.yaml", "UC", true, profile, error));
+  const int own_low = region_index(profile, "own_low");
+  const int enemy_low = region_index(profile, "enemy_low");
+  const int own_high = region_index(profile, "own_high");
+  const int enemy_high = region_index(profile, "enemy_high");
+  const int mid = region_index(profile, "mid");
+  const auto mirror_of = [&](int r) {
+    if (r == own_low) return enemy_low;
+    if (r == enemy_low) return own_low;
+    if (r == own_high) return enemy_high;
+    if (r == enemy_high) return own_high;
+    return mid;
+  };
+  // 5cm 网格：场内每点都有唯一区域，且 p 与 (28-x,15-y) 的区域互为镜像。
+  for (double x = 0.025; x < 28.0; x += 0.05)
+    for (double y = 0.025; y < 15.0; y += 0.05)
+    {
+      const int r = classify(profile, {x, y});
+      CHECK(r >= 0);
+      CHECK(classify(profile, {28.0 - x, 15.0 - y}) == mirror_of(r));
+    }
 }
 
 void rule_5()
 {
+  // 通道 id 不能为空或重复
+  expect_rejected(replace_once(original, "- id: own_road_tunnel\n", "- id: \"\"\n"), true, 5);
+  expect_rejected(replace_once(original, "- id: enemy_near_tunnel\n", "- id: own_road_tunnel\n"), true, 5);
+  expect_rejected(replace_once(original, "- id: enemy_road_bumps\n", "- id: own_road_bumps\n"), false, 5);
   // 对正点的 region 不存在
   expect_rejected(replace_once(original, "{p: [9.32, 3.5], region: own_low}   # A01", "{p: [9.32, 3.5], region: own_lowe}   # A01"), true, 5);
   // 两侧是同一个区域
@@ -322,10 +387,13 @@ void similarity_round_trips()
   transform.scale = 2.0;
   transform.rotation_deg = 90.0;
   transform.translation = {1.0, -3.0};
-  CHECK(near(transform.to_map({1, 0}), {1, -1}));
-  CHECK(near(transform.to_map({0, 1}), {-1, -3}));
+  CHECK(near(transform.to_official({1, 0}), {1, -1}));
+  CHECK(near(transform.to_official({0, 1}), {-1, -3}));
+  CHECK(near(transform.to_map({1, -1}), {1, 0}));
+  CHECK(near(transform.to_map({-1, -3}), {0, 1}));
   const Vec2 point{3.3, 12.7};
   CHECK(near(transform.to_official(transform.to_map(point)), point));
+  CHECK(near(transform.to_map(transform.to_official(point)), point));
 }
 
 void other_maps_are_present_but_incomplete()
@@ -361,6 +429,8 @@ int main()
   rule_7();
   rule_8();
   similarity_round_trips();
+  legacy_inline_classify();
+  coverage_grid_and_mirror();
   other_maps_are_present_but_incomplete();
   property_names();
   std::cout << "map config tests passed\n";

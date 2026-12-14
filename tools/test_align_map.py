@@ -31,12 +31,12 @@ maps:
 
 
 class AlignMapTests(unittest.TestCase):
-    def test_solve_official_to_map_similarity(self):
-        official = [(9.32, 2.15), (18.68, 12.85), (13.98, 14.44)]
+    def test_solve_map_to_official_similarity(self):
+        map_pts = [(9.32, 2.15), (18.68, 12.85), (13.98, 14.44)]
         yaw = math.radians(37.0)
         scale = 1.02
         c, s = scale * math.cos(yaw), scale * math.sin(yaw)
-        pairs = [(p, (c * p[0] - s * p[1] + 3.25, s * p[0] + c * p[1] - 4.75)) for p in official]
+        pairs = [(p, (c * p[0] - s * p[1] + 3.25, s * p[0] + c * p[1] - 4.75)) for p in map_pts]
         theta, solved_scale, tx, ty = align_map.solve(pairs, use_scale=True)
         self.assertAlmostEqual(math.degrees(theta), 37.0)
         self.assertAlmostEqual(solved_scale, 1.02)
@@ -63,10 +63,12 @@ class AlignMapTests(unittest.TestCase):
             yaw = math.radians(90.0)
             c, s = math.cos(yaw), math.sin(yaw)
             rows = ["id,map_x,map_y"]
-            for tid, p in (("own_road_tunnel", (9.32, 2.15)),
-                           ("enemy_road_tunnel", (18.68, 12.85)),
-                           ("own_far_tunnel", (13.98, 14.44))):
-                mx, my = c * p[0] - s * p[1] + 1.5, s * p[0] + c * p[1] - 2.0
+            for tid, off in (("own_road_tunnel", (9.32, 2.15)),
+                             ("enemy_road_tunnel", (18.68, 12.85)),
+                             ("own_far_tunnel", (13.98, 14.44))):
+                # official = R(90) * map + (1.5, -2.0) => map = R(-90) * (official - (1.5, -2.0))
+                dx, dy = off[0] - 1.5, off[1] + 2.0
+                mx, my = c * dx + s * dy, -s * dx + c * dy
                 rows.append(f"{tid},{mx:.6f},{my:.6f}")
             pairs_csv.write_text("\n".join(rows) + "\n", encoding="utf-8")
 

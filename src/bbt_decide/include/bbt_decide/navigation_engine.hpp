@@ -28,6 +28,7 @@ enum class ChassisMode : uint8_t
   Independent = 1,
   Rotor = 2,
   Follow = 3,
+  Unknown = 255,
 };
 
 enum class FoldState : uint8_t
@@ -109,8 +110,8 @@ struct NavigationInput
   Vec2 odom_map;
 
   // 来自电控反馈
-  ChassisMode chassis_mode = ChassisMode::Rotor;
-  FoldState fold_state = FoldState::Unfolded;
+  ChassisMode chassis_mode = ChassisMode::Unknown;
+  FoldState fold_state = FoldState::Unknown;
 
   // 来自 Nav2 Action 客户端的完成回执（用 goal_id 做代数隔离）
   std::optional<uint64_t> nav2_to_pose_succeeded_goal_id;
@@ -164,6 +165,9 @@ public:
   NavigationOutput tick(const NavigationInput& input);
 
   // 只读状态查询（供测试与调试）
+  bool calibration_enabled() const;
+  double calibration_rotation_deg() const;
+  std::optional<Vec2> map_to_official(Vec2 map) const;
   int current_region_idx() const;
   bool has_operator_task() const;
   bool in_committed_crossing() const;

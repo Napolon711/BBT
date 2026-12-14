@@ -5,10 +5,10 @@
 <root BTCPP_format="4" main_tree_to_execute="BRoot">
   <BehaviorTree ID="BRoot">
     <ReactiveSequence name="b_tick">
-      <ReadInputs name="read_inputs"/>
+      <ReadNavInputs name="read_inputs"/>
       <ReactiveFallback name="match_or_standby">
         <ReactiveSequence name="in_match">
-          <MatchRunning name="match_running"/>
+          <IsMatchRunning name="match_running"/>
           <ObserveOperator name="observe_operator"/>
           <ReactiveFallback name="operator_or_decision_target">
             <Sequence name="operator_task">
@@ -16,7 +16,7 @@
               <ReactiveFallback name="release_or_keep">
                 <ForceFailure name="release_if_cleared">
                   <Sequence name="clear_sequence">
-                    <OperatorClear10s name="operator_clear_10s"/>
+                    <OperatorClearDue name="operator_clear_10s"/>
                     <ConsumeOperator name="consume_operator"/>
                   </Sequence>
                 </ForceFailure>

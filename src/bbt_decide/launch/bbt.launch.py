@@ -51,7 +51,7 @@ def generate_launch_description():
         referee = Node(
             package="bbt_decide",
             executable="referee_executor_node",
-            name="bbt_referee_executor",
+            name="referee_executor",
             output="screen",
             parameters=[
                 {"own_team": own_team},
@@ -63,13 +63,13 @@ def generate_launch_description():
     aim = Node(
         package="bbt_decide",
         executable="aim_executor_node",
-        name="bbt_aim_executor",
+        name="aim_executor",
         output="screen",
     )
     navigation = Node(
         package="bbt_decide",
         executable="navigation_executor_node",
-        name="bbt_navigation_executor",
+        name="navigation_executor",
         output="screen",
         parameters=map_parameters
         + [
