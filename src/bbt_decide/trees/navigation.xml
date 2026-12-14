@@ -1,0 +1,65 @@
+<?xml version="1.0"?>
+<!-- BBT 导航执行器 B 行为树（docs/decision-logic.md 第 10 节）：
+     独立常驻节点 20 Hz tick；表达比赛门控、操作手接管与 10s 脱战释放、
+     有记忆的过洞事务（FOLLOW->折叠->穿越->展开->ROTOR）、起伏事务（不折叠）、普通导航与待机。 -->
+<root BTCPP_format="4" main_tree_to_execute="BRoot">
+  <BehaviorTree ID="BRoot">
+    <ReactiveSequence name="b_tick">
+      <ReadInputs name="read_inputs"/>
+      <ReactiveFallback name="match_or_standby">
+        <ReactiveSequence name="in_match">
+          <MatchRunning name="match_running"/>
+          <ObserveOperator name="observe_operator"/>
+          <ReactiveFallback name="operator_or_decision_target">
+            <Sequence name="operator_task">
+              <HasOperatorTask name="has_operator_task"/>
+              <ReactiveFallback name="release_or_keep">
+                <ForceFailure name="release_if_cleared">
+                  <Sequence name="clear_sequence">
+                    <OperatorClear10s name="operator_clear_10s"/>
+                    <ConsumeOperator name="consume_operator"/>
+                  </Sequence>
+                </ForceFailure>
+                <SelectOperatorTarget name="select_operator_target"/>
+              </ReactiveFallback>
+            </Sequence>
+            <SelectDecisionTarget name="select_decision_target"/>
+          </ReactiveFallback>
+          <SelectConfiguredRegionRoute name="select_route"/>
+          <ReactiveFallback name="route_and_execute">
+            <ReactiveSequence name="tunnel_branch">
+              <NeedsTunnel name="needs_tunnel"/>
+              <Sequence name="tunnel_transaction">
+                <PrepareTunnel name="prepare_tunnel"/>
+                <NavigateEntry name="navigate_tunnel_entry"/>
+                <SetFollow name="tunnel_set_follow"/>
+                <RequestFold name="request_fold"/>
+                <TraverseTunnel name="traverse_tunnel"/>
+                <RequestUnfold name="request_unfold"/>
+                <SetRotor name="tunnel_set_rotor"/>
+                <CompleteTunnel name="complete_tunnel"/>
+              </Sequence>
+            </ReactiveSequence>
+            <ReactiveSequence name="rough_branch">
+              <NeedsRough name="needs_rough"/>
+              <Sequence name="rough_transaction">
+                <PrepareRough name="prepare_rough"/>
+                <NavigateRoughEntry name="navigate_rough_entry"/>
+                <SetFollow name="rough_set_follow"/>
+                <NavigateRoughExit name="navigate_rough_exit"/>
+                <SetRotor name="rough_set_rotor"/>
+                <CompleteRough name="complete_rough"/>
+              </Sequence>
+            </ReactiveSequence>
+            <ReactiveSequence name="direct_branch">
+              <NeedsDirectNav name="needs_direct_nav"/>
+              <NavigateDirect name="navigate_direct"/>
+            </ReactiveSequence>
+            <HoldUnsupported name="hold_unsupported"/>
+          </ReactiveFallback>
+        </ReactiveSequence>
+        <Standby name="standby"/>
+      </ReactiveFallback>
+    </ReactiveSequence>
+  </BehaviorTree>
+</root>

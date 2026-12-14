@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <mutex>
+#include <stdexcept>
 
 namespace ros2_libxr
 {
@@ -71,22 +72,25 @@ std::size_t EncodeSharedTopic(std::uint32_t topic_crc32, const void * payload,
                               std::uint8_t * dst, std::size_t cap)
 {
   const std::size_t total = kStBaseSize + payload_len;
-  if (dst == nullptr || cap < total || payload_len > 0xFFFFFFU)
+  if (dst == nullptr || cap < total || payload_len > 0xFFFFFFU ||
+      (payload_len > 0 && payload == nullptr))
   {
     return 0;
   }
   std::memset(dst, 0, kStHeaderSize);
   dst[0] = kStPrefix;
-  dst[1] = static_cast<std::uint8_t>((payload_len >> 16) & 0xFFU);
+  dst[1] = static_cast<std::uint8_t>(payload_len & 0xFFU);
   dst[2] = static_cast<std::uint8_t>((payload_len >> 8) & 0xFFU);
-  dst[3] = static_cast<std::uint8_t>(payload_len & 0xFFU);
-  std::memcpy(&dst[4], &topic_crc32, sizeof(topic_crc32));
-  for (int i = 0; i < 8; ++i)
+  dst[3] = static_cast<std::uint8_t>((payload_len >> 16) & 0xFFU);
+  for (int i = 0; i < 4; ++i)
+    dst[4 + i] = static_cast<std::uint8_t>(topic_crc32 >> (8 * i));
+  for (int i = 0; i < 6; ++i)
   {
-    dst[8 + i] = static_cast<std::uint8_t>((timestamp_us >> ((7 - i) * 8)) & 0xFFU);
+    dst[8 + i] = static_cast<std::uint8_t>((timestamp_us >> (i * 8)) & 0xFFU);
   }
-  dst[16] = Crc8(dst, 16);
-  if (payload_len > 0 && payload != nullptr)
+  dst[14] = kStVersion;
+  dst[15] = Crc8(dst, 15);
+  if (payload_len > 0)
   {
     std::memcpy(&dst[kStHeaderSize], payload, payload_len);
   }
@@ -96,6 +100,7 @@ std::size_t EncodeSharedTopic(std::uint32_t topic_crc32, const void * payload,
 
 SharedTopicParser::SharedTopicParser(std::size_t max_buffer) : cap_(max_buffer)
 {
+  if (cap_ < kStBaseSize) throw std::invalid_argument("SharedTopic buffer too small");
   buf_ = new std::uint8_t[cap_];
 }
 
@@ -149,7 +154,7 @@ void SharedTopicParser::parse()
     }
 
     // 2) 帧头 CRC8
-    if (Crc8(buf_, 16) != buf_[16])
+    if (buf_[14] != kStVersion || Crc8(buf_, 15) != buf_[15])
     {
       std::memmove(buf_, buf_ + 1, len_ - 1);
       --len_;
@@ -159,8 +164,8 @@ void SharedTopicParser::parse()
     }
 
     const std::size_t payload_len =
-        (static_cast<std::size_t>(buf_[1]) << 16) |
-        (static_cast<std::size_t>(buf_[2]) << 8) | static_cast<std::size_t>(buf_[3]);
+        static_cast<std::size_t>(buf_[1]) |
+        (static_cast<std::size_t>(buf_[2]) << 8) | (static_cast<std::size_t>(buf_[3]) << 16);
     const std::size_t total = kStBaseSize + payload_len;
     if (payload_len > cap_ - kStBaseSize)
     {
@@ -187,11 +192,12 @@ void SharedTopicParser::parse()
     }
 
     Frame frame;
-    std::memcpy(&frame.topic_crc32, &buf_[4], sizeof(frame.topic_crc32));
+    for (int i = 0; i < 4; ++i)
+      frame.topic_crc32 |= static_cast<std::uint32_t>(buf_[4 + i]) << (8 * i);
     std::uint64_t ts = 0;
-    for (int i = 0; i < 8; ++i)
+    for (int i = 0; i < 6; ++i)
     {
-      ts = (ts << 8) | static_cast<std::uint64_t>(buf_[8 + i]);
+      ts |= static_cast<std::uint64_t>(buf_[8 + i]) << (8 * i);
     }
     frame.timestamp_us = ts;
     frame.payload = buf_ + kStHeaderSize;
@@ -201,8 +207,6 @@ void SharedTopicParser::parse()
     {
       handler_(frame);
     }
-    ++frames_ok_;
-    bytes_consumed_ += total;
     std::memmove(buf_, buf_ + total, len_ - total);
     len_ -= total;
   }

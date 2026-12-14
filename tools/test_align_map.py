@@ -5,146 +5,128 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import yaml
+
 from tools import align_map
 
 
+SAMPLE_MAPS = """# 注释保留检查
+maps:
+  UC:
+    calibration:
+      enable_red_blue_calibration: true
+      enable_official_to_map_calibration: true
+      transform: {scale: 1.0, rotation_deg: 0.0, translation: [0.0, 0.0]}
+      tunnel_center_samples: []
+    point_tables:
+      enable_tunnel_true:
+        tunnels:
+          - id: own_road_tunnel
+            center: [9.32, 2.15]
+          - id: enemy_road_tunnel
+            center: [18.68, 12.85]
+          - id: own_far_tunnel
+            center: [13.98, 14.44]
+"""
+
+
 class AlignMapTests(unittest.TestCase):
-    def test_blue_team_field_rotation_matches_operator_rule(self):
-        self.assertEqual(align_map.team_field_point((7.69, 3.92), "blue"),
-                         (20.31, 11.08))
-        self.assertEqual(align_map.team_field_point((7.69, 3.92), "red"),
-                         (7.69, 3.92))
-
-    def test_solve_two_tunnel_centers_for_blue_map(self):
-        field = [align_map.team_field_point((2.0, 1.0), "blue"),
-                 align_map.team_field_point((20.0, 10.0), "blue")]
+    def test_solve_official_to_map_similarity(self):
+        official = [(9.32, 2.15), (18.68, 12.85), (13.98, 14.44)]
         yaw = math.radians(37.0)
-        c, s = math.cos(yaw), math.sin(yaw)
-        pairs = [(p, (c * p[0] - s * p[1] + 3.25,
-                      s * p[0] + c * p[1] - 4.75)) for p in field]
-        theta, scale, dx, dy = align_map.solve(pairs)
+        scale = 1.02
+        c, s = scale * math.cos(yaw), scale * math.sin(yaw)
+        pairs = [(p, (c * p[0] - s * p[1] + 3.25, s * p[0] + c * p[1] - 4.75)) for p in official]
+        theta, solved_scale, tx, ty = align_map.solve(pairs, use_scale=True)
         self.assertAlmostEqual(math.degrees(theta), 37.0)
-        self.assertAlmostEqual(scale, 1.0)
-        self.assertAlmostEqual(dx, 3.25)
-        self.assertAlmostEqual(dy, -4.75)
-        self.assertLess(max(align_map.residuals(pairs, theta, scale, dx, dy)), 1e-9)
+        self.assertAlmostEqual(solved_scale, 1.02)
+        self.assertAlmostEqual(tx, 3.25)
+        self.assertAlmostEqual(ty, -4.75)
+        self.assertLess(max(align_map.residuals(pairs, theta, solved_scale, tx, ty)), 1e-9)
+        self.assertLess(max(align_map.leave_one_out_residuals(pairs, use_scale=True)), 1e-9)
 
-    def test_single_origin_requires_known_yaw_and_solves_translation(self):
-        pairs = [((20.31, 11.08), (2.0, -3.0))]
+    def test_single_point_requires_fixed_yaw(self):
+        pairs = [((1.0, 2.0), (0.0, 0.0))]
         with self.assertRaises(ValueError):
             align_map.solve(pairs)
-        theta, scale, dx, dy = align_map.solve(pairs, fixed_yaw_deg=90.0)
+        theta, scale, tx, ty = align_map.solve(pairs, fixed_yaw_deg=90.0)
         self.assertAlmostEqual(math.degrees(theta), 90.0)
         self.assertEqual(scale, 1.0)
-        self.assertAlmostEqual(dx, 13.08)
-        self.assertAlmostEqual(dy, -23.31)
+        self.assertAlmostEqual(tx, 2.0)
+        self.assertAlmostEqual(ty, -1.0)
 
-    def test_blue_write_preserves_red_transform(self):
+    def test_cli_writes_transform_to_maps_yaml_and_preserves_comments(self):
         with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / "decision.yaml"
-            path.write_text("field_to_map:\n  enabled: true\n  dx: 1\n  dy: 2\n"
-                            "  dyaw_deg: 3\nsafety:\n  spin_w: 1\n",
-                            encoding="utf-8")
-            align_map.write_yaml(path, 4, 5, 6, "blue_field_to_map")
-            import yaml
-            config = yaml.safe_load(path.read_text(encoding="utf-8"))
-            self.assertEqual(config["field_to_map"],
-                             {"enabled": True, "dx": 1, "dy": 2, "dyaw_deg": 3})
-            self.assertEqual(config["blue_field_to_map"],
-                             {"enabled": True, "dx": 4, "dy": 5, "dyaw_deg": 6})
-            self.assertEqual(config["safety"]["spin_w"], 1)
+            maps_path = Path(temp) / "maps.yaml"
+            maps_path.write_text(SAMPLE_MAPS, encoding="utf-8")
+            pairs_csv = Path(temp) / "pairs.csv"
+            yaw = math.radians(90.0)
+            c, s = math.cos(yaw), math.sin(yaw)
+            rows = ["id,map_x,map_y"]
+            for tid, p in (("own_road_tunnel", (9.32, 2.15)),
+                           ("enemy_road_tunnel", (18.68, 12.85)),
+                           ("own_far_tunnel", (13.98, 14.44))):
+                mx, my = c * p[0] - s * p[1] + 1.5, s * p[0] + c * p[1] - 2.0
+                rows.append(f"{tid},{mx:.6f},{my:.6f}")
+            pairs_csv.write_text("\n".join(rows) + "\n", encoding="utf-8")
 
-    def test_blue_write_supports_inline_legacy_transform(self):
-        with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / "decision.yaml"
-            path.write_text("field_to_map: {enabled: true, dx: 1, dy: 2, dyaw_deg: 3}\n",
-                            encoding="utf-8")
-            align_map.write_yaml(path, 4, 5, 6, "blue_field_to_map")
-            import yaml
-            config = yaml.safe_load(path.read_text(encoding="utf-8"))
-            self.assertEqual(config["field_to_map"]["dx"], 1)
-            self.assertEqual(config["blue_field_to_map"]["dyaw_deg"], 6)
+            res = subprocess.run([
+                sys.executable, str(Path(align_map.__file__)),
+                str(pairs_csv), "--maps", str(maps_path), "--map-type", "UC", "--write",
+            ], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
-    def test_recalibration_without_final_newline_preserves_other_team(self):
-        with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / "decision.yaml"
-            path.write_text("blue_field_to_map: {dx: 10, dy: 20, dyaw_deg: 30}\n"
-                            "field_to_map:\n  enabled: true\n  dx: 1\n  dy: 2\n"
-                            "  dyaw_deg: 3", encoding="utf-8")
-            align_map.write_yaml(path, 4, 5, 6)
-            import yaml
-            config = yaml.safe_load(path.read_text(encoding="utf-8"))
-            self.assertEqual(config["field_to_map"]["dyaw_deg"], 6)
-            self.assertEqual(config["blue_field_to_map"],
-                             {"dx": 10, "dy": 20, "dyaw_deg": 30})
+            updated_text = maps_path.read_text(encoding="utf-8")
+            self.assertIn("# 注释保留检查", updated_text)
+            doc = yaml.safe_load(updated_text)
+            tf = doc["maps"]["UC"]["calibration"]["transform"]
+            self.assertAlmostEqual(tf["scale"], 1.0, places=4)
+            self.assertAlmostEqual(tf["rotation_deg"], 90.0, places=4)
+            self.assertAlmostEqual(tf["translation"][0], 1.5, places=4)
+            self.assertAlmostEqual(tf["translation"][1], -2.0, places=4)
 
-    def test_cli_single_anchor_calibrates_blue_and_preserves_red(self):
+    def test_cli_rejects_excess_residual_without_modifying_maps_yaml(self):
         with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / "decision.yaml"
-            path.write_text("geometry_reference: red\n"
-                            "field_to_map: {enabled: true, dx: 1, dy: 2, dyaw_deg: 3}\n",
-                            encoding="utf-8")
-            pairs = Path(temp) / "pairs.csv"
-            pairs.write_text("id,field_x,field_y,map_x,map_y\n"
-                             "origin,7.69,3.92,2,-3\n", encoding="utf-8")
-            result = subprocess.run([sys.executable, str(Path(align_map.__file__)),
-                                     str(pairs), "--config", str(path), "--team", "blue",
-                                     "--dyaw-deg", "90", "--write"],
-                                    capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            import yaml
-            config = yaml.safe_load(path.read_text(encoding="utf-8"))
-            self.assertEqual(config["field_to_map"],
-                             {"enabled": True, "dx": 1, "dy": 2, "dyaw_deg": 3})
-            self.assertEqual(config["blue_field_to_map"],
-                             {"enabled": True, "dx": 13.08, "dy": -23.31, "dyaw_deg": 90})
+            maps_path = Path(temp) / "maps.yaml"
+            maps_path.write_text(SAMPLE_MAPS, encoding="utf-8")
+            pairs_csv = Path(temp) / "pairs.csv"
+            # 第 3 个点故意偏离 0.5 m
+            pairs_csv.write_text(
+                "id,map_x,map_y\n"
+                "own_road_tunnel,9.32,2.15\n"
+                "enemy_road_tunnel,18.68,12.85\n"
+                "own_far_tunnel,13.98,14.94\n",
+                encoding="utf-8",
+            )
+            res = subprocess.run([
+                sys.executable, str(Path(align_map.__file__)),
+                str(pairs_csv), "--maps", str(maps_path), "--map-type", "UC", "--write",
+            ], capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(maps_path.read_text(encoding="utf-8"), SAMPLE_MAPS)
 
-    def test_blue_write_stays_inside_yaml_document(self):
-        with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / "decision.yaml"
-            path.write_text("field_to_map: {dx: 1}\n...\n", encoding="utf-8")
-            align_map.write_yaml(path, 4, 5, 6, "blue_field_to_map")
-            import yaml
-            config = yaml.safe_load(path.read_text(encoding="utf-8"))
-            self.assertEqual(config["blue_field_to_map"]["dx"], 4)
+    def test_solve_rejects_non_positive_scale(self):
+        # 角度与标定点反向（固定旋转 180 度）时解出的尺度为负，必须拒绝
+        pairs = [((0.0, 0.0), (0.0, 0.0)), ((1.0, 0.0), (1.0, 0.0))]
+        with self.assertRaises(ValueError):
+            align_map.solve(pairs, use_scale=True, fixed_yaw_deg=180.0)
 
-    def test_alias_transform_rejected_without_modifying_config(self):
+    def test_write_maps_transform_inserts_after_inline_comment(self):
+        sample_without_tf = """maps:
+  UC:
+    calibration:
+      enable_red_blue_calibration: true
+      enable_official_to_map_calibration: true   # 保留此行尾注释
+"""
         with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / "decision.yaml"
-            original = "shared: &shared {dx: 1}\nfield_to_map: *shared\n"
-            path.write_text(original, encoding="utf-8")
-            with self.assertRaises(SystemExit):
-                align_map.write_yaml(path, 4, 5, 6)
-            self.assertEqual(path.read_text(encoding="utf-8"), original)
-
-    def test_recalibration_preserves_comments_and_final_newline(self):
-        with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / "decision.yaml"
-            path.write_text("field_to_map:\n  enabled: true\n  dx: 1\n  dy: 2\n"
-                            "  dyaw_deg: 3\n# Blue transform\n"
-                            "blue_field_to_map: {dx: 10}", encoding="utf-8")
-            align_map.write_yaml(path, 4, 5, 6)
-            result = path.read_text(encoding="utf-8")
-            self.assertIn("# Blue transform\nblue_field_to_map: {dx: 10}", result)
-            self.assertTrue(result.endswith("\n"))
-
-    def test_cli_custom_map_skips_team_rotation(self):
-        with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / "decision.yaml"
-            path.write_text("field_to_map: {enabled: true, dx: 0, dy: 0, dyaw_deg: 0}\n",
-                            encoding="utf-8")
-            pairs = Path(temp) / "pairs.csv"
-            pairs.write_text("id,field_x,field_y,map_x,map_y\norigin,1,2,0,0\n",
-                             encoding="utf-8")
-            result = subprocess.run([sys.executable, str(Path(align_map.__file__)),
-                                     str(pairs), "--config", str(path), "--team", "blue",
-                                     "--dyaw-deg", "90", "--write"],
-                                    capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            import yaml
-            config = yaml.safe_load(path.read_text(encoding="utf-8"))
-            self.assertEqual(config["blue_field_to_map"],
-                             {"enabled": True, "dx": 2, "dy": -1, "dyaw_deg": 90})
+            maps_path = Path(temp) / "maps.yaml"
+            maps_path.write_text(sample_without_tf, encoding="utf-8")
+            align_map.write_maps_transform(maps_path, "UC", 1.0, 15.0, 1.0, -2.0)
+            updated = maps_path.read_text(encoding="utf-8")
+            self.assertIn("enable_official_to_map_calibration: true   # 保留此行尾注释\n", updated)
+            doc = yaml.safe_load(updated)
+            tf = doc["maps"]["UC"]["calibration"]["transform"]
+            self.assertAlmostEqual(tf["rotation_deg"], 15.0, places=4)
 
 
 if __name__ == "__main__":

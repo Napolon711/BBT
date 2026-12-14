@@ -1,3 +1,7 @@
+## External repository boundary (`Jiu-xiao/rmsim`)
+
+`Jiu-xiao/rmsim` is **read-only** upstream (owner instruction 2026-11-29, updated 2026-11-30): never rewrite, modify, delete or commit anything in that repository, and never push to it. A local clone may be pulled, used and modified, and **rmsim code may enter our repositories when it improves our simulation** (the owner, 2026-11-30; it replaces the earlier "nothing derived enters any repository"). The one red line: **simulation content, rmsim-derived content included, is never uploaded to GitHub — what is not uploaded is not shared**; until the owner says otherwise nothing simulated is pushed to any GitHub repository.
+
 ## Agent skills
 
 ### Issue tracker

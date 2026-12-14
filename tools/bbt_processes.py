@@ -20,12 +20,72 @@ ROS_NODE_NAMES = {
     "bbt_decide_node": "/bbt_decide",
 }
 READY_TOPICS = (
+    ("/referee/state", 1, 2),
     ("/referee/intent", 1, 1),
     ("/referee/result", 1, 1),
     ("/aim_executor/intent", 1, 1),
-    ("/aim_executor/result", 1, 1),
-    ("/navigation_executor/status", 1, 1),
+    ("/navigation_executor/phase", 1, 1),
 )
+
+
+def _read_red_blue_calibration(maps_path: Path, map_type: str) -> bool | None:
+    if not maps_path.is_file():
+        return None
+    text = maps_path.read_text(encoding="utf-8")
+    try:
+        import yaml  # type: ignore
+
+        data = yaml.safe_load(text) or {}
+        maps = data.get("maps")
+        if isinstance(maps, dict) and isinstance(maps.get(map_type), dict):
+            cal = maps[map_type].get("calibration")
+            if isinstance(cal, dict) and isinstance(cal.get("enable_red_blue_calibration"), bool):
+                return cal["enable_red_blue_calibration"]
+        return None
+    except ModuleNotFoundError:
+        pass
+
+    # 无 PyYAML 环境下的轻量回退解析：按缩进定位 maps.<map_type>.calibration.enable_red_blue_calibration
+    maps_indent = map_indent = cal_indent = None
+    for raw in text.splitlines():
+        stripped = raw.split("#", 1)[0].rstrip()
+        if not stripped.strip():
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        content = stripped.strip()
+        if maps_indent is None:
+            if content == "maps:":
+                maps_indent = indent
+            continue
+        if indent <= maps_indent:
+            break
+        if map_indent is None:
+            if content == f"{map_type}:":
+                map_indent = indent
+            continue
+        if indent <= map_indent:
+            if content == f"{map_type}:":
+                map_indent = indent
+                cal_indent = None
+            else:
+                map_indent = None
+                cal_indent = None
+            continue
+        if cal_indent is None:
+            if content == "calibration:":
+                cal_indent = indent
+            continue
+        if indent <= cal_indent:
+            cal_indent = indent if content == "calibration:" else None
+            continue
+        if content.startswith("enable_red_blue_calibration:"):
+            val = content.split(":", 1)[1].strip().lower()
+            if val == "true":
+                return True
+            if val == "false":
+                return False
+            return None
+    return None
 
 
 def node_path(name: str, install_root: Path | None = None) -> Path:
@@ -34,36 +94,51 @@ def node_path(name: str, install_root: Path | None = None) -> Path:
     return (install_root or ROOT / "install") / "bbt_decide" / "lib" / "bbt_decide" / name
 
 
-def node_commands(config_file: Path, own_team: str, data_source: str,
+def node_commands(map_type: str = "UC", enable_tunnel: bool = True,
+                  own_team: str = "red",
+                  enable_red_blue_calibration: bool | None = None,
+                  maps_file: Path | None = None,
+                  params_file: Path | None = None,
                   tree_file: Path | None = None,
                   install_root: Path | None = None,
                   executables: Mapping[str, Path] | None = None) -> dict[str, list[str]]:
     """Return A, C, B, D argv lists in dependency-start order."""
+    if map_type not in ("UC", "UL", "unofficial_mystery"):
+        raise ValueError("map_type must be UC, UL or unofficial_mystery")
     if own_team not in ("red", "blue"):
         raise ValueError("own_team must be red or blue")
-    if data_source not in ("real", "sim"):
-        raise ValueError("data_source must be real or sim")
-    common = [
-        "-p", f"config_file:={config_file}", "-p", f"own_team:={own_team}",
-        "-p", f"data_source:={data_source}", "-p", "referee_protocol:='2027'",
+    if enable_red_blue_calibration is None:
+        resolved_maps = maps_file if maps_file is not None else (ROOT / "src/bbt_decide/config/maps.yaml")
+        parsed = _read_red_blue_calibration(resolved_maps, map_type)
+        enable_red_blue_calibration = parsed if parsed is not None else (map_type != "unofficial_mystery")
+
+    common_map = [
+        "-p", f"map_type:={map_type}",
+        "-p", f"enable_tunnel:={'true' if enable_tunnel else 'false'}",
     ]
+    if maps_file is not None:
+        common_map.extend(["-p", f"maps_file:={maps_file}"])
+
     executable = lambda name: Path(executables[name]) if executables is not None else node_path(name, install_root)
-    command = [str(executable("bbt_decide_node")), "--ros-args", *common]
+    d_cmd = [str(executable("bbt_decide_node")), "--ros-args", *common_map]
+    if params_file is not None:
+        d_cmd.extend(["-p", f"params_file:={params_file}"])
     if tree_file is not None:
-        command.extend(["-p", f"tree_file:={tree_file}"])
+        d_cmd.extend(["-p", f"tree_file:={tree_file}"])
+
     return {
         "referee_executor_node": [
             str(executable("referee_executor_node")), "--ros-args",
-            "-p", f"own_team:={own_team}", "-p", f"data_source:={data_source}",
+            "-p", f"own_team:={own_team}",
+            "-p", f"enable_red_blue_calibration:={'true' if enable_red_blue_calibration else 'false'}",
         ],
         "aim_executor_node": [
-            str(executable("aim_executor_node")), "--ros-args",
-            "-p", f"data_source:={data_source}",
+            str(executable("aim_executor_node")),
         ],
         "navigation_executor_node": [
-            str(executable("navigation_executor_node")), "--ros-args", *common,
+            str(executable("navigation_executor_node")), "--ros-args", *common_map,
         ],
-        "bbt_decide_node": command,
+        "bbt_decide_node": d_cmd,
     }
 
 
@@ -133,12 +208,22 @@ def wait_for_endpoints(processes: BBTProcesses, seconds: float,
     raise TimeoutError(f"BBT topic endpoints were not ready in {seconds:.1f}s: {details}")
 
 
-def start_bbt(config_file: Path, own_team: str, data_source: str, log_dir: Path,
-              tree_file: Path | None = None, install_root: Path | None = None,
+def start_bbt(map_type: str = "UC", enable_tunnel: bool = True,
+              own_team: str = "red",
+              enable_red_blue_calibration: bool | None = None,
+              log_dir: Path | None = None,
+              maps_file: Path | None = None,
+              params_file: Path | None = None,
+              tree_file: Path | None = None,
+              install_root: Path | None = None,
               env: Mapping[str, str] | None = None,
               executables: Mapping[str, Path] | None = None,
               startup_timeout: float = 8.0) -> BBTProcesses:
-    commands = node_commands(config_file, own_team, data_source, tree_file, install_root, executables)
+    commands = node_commands(map_type, enable_tunnel, own_team,
+                             enable_red_blue_calibration,
+                             maps_file, params_file, tree_file, install_root, executables)
+    if log_dir is None:
+        log_dir = ROOT / "runs" / "bbt_logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     processes = BBTProcesses(log_dir)
     child_env = dict(os.environ if env is None else env)

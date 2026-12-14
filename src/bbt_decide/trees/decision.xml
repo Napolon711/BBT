@@ -1,0 +1,46 @@
+<?xml version="1.0"?>
+<!-- BBT 决策 D 行为树（docs/decision-logic.md 第 2 节）：
+     比赛进行时每拍按顺序执行：1. 资源（锁存 + 买弹） -> 2. 去哪（优先级 + 防抖） -> 3. 给自瞄意图；
+     比赛未进行时走待机分支。有/无前哨通过 IsOutpostEnabled 门控集成在同一棵树里。 -->
+<root BTCPP_format="4" main_tree_to_execute="DecisionRoot">
+  <BehaviorTree ID="DecisionRoot">
+    <ReactiveSequence name="decision_tick">
+      <ReadAndPrepareTick name="read_and_prepare"/>
+      <ReactiveFallback name="match_or_standby">
+        <ReactiveSequence name="in_match">
+          <IsMatchRunning name="is_match_running"/>
+          <Sequence name="resource_step">
+            <UpdateHomeLatch name="update_home_latch"/>
+            <Fallback name="try_buy_ammo">
+              <TryLocalAmmo name="try_local_ammo"/>
+              <TryRemoteAmmo name="try_remote_ammo"/>
+              <AlwaysSuccess name="no_buy_needed"/>
+            </Fallback>
+          </Sequence>
+          <Sequence name="move_step">
+            <Fallback name="select_move_candidate">
+              <Sequence name="home_latch_branch">
+                <IsHomeLatchActive name="is_home_latch_active"/>
+                <PickSupplyTarget name="pick_supply_target"/>
+              </Sequence>
+              <Sequence name="retake_branch">
+                <IsOutpostEnabled name="outpost_enabled_for_retake"/>
+                <NeedRetake name="need_retake"/>
+                <PickRetakePoint name="pick_retake_point"/>
+              </Sequence>
+              <Sequence name="outpost_branch">
+                <IsOutpostEnabled name="outpost_enabled_for_outpost"/>
+                <NeedOutpost name="need_outpost"/>
+                <PickOutpostPoint name="pick_outpost_point"/>
+              </Sequence>
+              <PickPatrolOrHomeFallback name="pick_patrol_or_home"/>
+            </Fallback>
+            <ApplyTargetDebounceAndCommit name="apply_debounce_and_commit"/>
+          </Sequence>
+          <ComputeAimIntent name="compute_aim_intent"/>
+        </ReactiveSequence>
+        <EnterStandby name="enter_standby"/>
+      </ReactiveFallback>
+    </ReactiveSequence>
+  </BehaviorTree>
+</root>

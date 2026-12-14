@@ -19,8 +19,6 @@ from rclpy.executors import SingleThreadedExecutor
 from rm2027_interfaces.action import NavigationTarget
 
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-ROOT = Path(__file__).resolve().parents[3]
-CONFIG = ROOT / "src/bbt_decide/config/decision.yaml"
 
 
 def spin_until(executor, predicate, timeout, description):
@@ -44,9 +42,8 @@ def main():
             with log_path.open("w+") as log:
                 process = subprocess.Popen([
                     sys.argv[1], "--ros-args",
-                    "-p", f"config_file:={CONFIG}",
-                    "-p", "own_team:=red",
-                    "-p", "data_source:=sim",
+                    "-p", "map_type:=UC",
+                    "-p", "enable_tunnel:=true",
                 ], stdout=log, stderr=subprocess.STDOUT, env=os.environ.copy())
 
                 spin_until(executor, lambda: client.wait_for_server(timeout_sec=0.0),

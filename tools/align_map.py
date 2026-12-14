@@ -1,206 +1,256 @@
 #!/usr/bin/env python3
-"""把"导航建图坐标系"对齐到"点表场地坐标系"——BBT 版。
+"""离线拟合官方图 -> Nav2 map 相似变换，并写入 maps.yaml（BBT 版）。
 
-用法：
-  # 1) 写对应表：洞名从 tunnels[].center 取场地坐标；也可填 field_x,field_y。
-  #    至少 2 个分散锚点；已知 map 朝向时可用单点并给 --dyaw-deg。
-  cat > pairs.csv <<'EOF'
-  id,field_x,field_y,map_x,map_y
-  own_road_tunnel,,,3.42,1.05
-  enemy_road_tunnel,,,-2.10,4.77
-  enemy_near_tunnel,,,1.20,-3.31
-  EOF
-
-  # 2) 解算（场地系坐标自动从 decision.yaml 的 tunnels[].center 取）
-  python3 tools/align_map.py pairs.csv
-
-  # 3) 红方写入 field_to_map；蓝方加 --team blue 写入 blue_field_to_map
-  python3 tools/align_map.py pairs.csv --write
-
-说明：
-- 只解 **旋转 + 平移**（dx, dy, dyaw_deg），不解缩放：两边都是米制，建图不该有
-  尺度差；若确实有尺度漂移，加 --scale 会同时解出 s（写进 yaml 前需要扩展字段）。
-- 2 个分散点 → 唯一解；≥3 个点 → 最小二乘；单点只有在已知 map 朝向时可解平移。
-- 正式场地 --team blue 会先将场地点旋转为 (28-x, 15-y)，再解蓝方 map 变换；
-  自定义地图 geometry_reference: none 不换边，与决策运行时一致。
-- 对齐后 BBT 加载配置时会把 points / tunnels 的全部坐标一起搬到建图系，
-  发给导航的 /goal_pose 与收到的 /odom 就在同一系里了。
-- 仿真必须提供与点表一致的场地坐标；实车标定后必须 enabled: true。
+规则依据 docs/decision-logic.md 第 4 节、15.1 节：
+- 使用官方图与实地 map 图上的洞中心对应点求解：
+    p_map = scale * R(rotation_deg) * p_official + translation
+- 红蓝两局共用同一份变换（本工具无 --team 参数）。
+- 验收阈值：点残差 <= 0.05 m，留一残差（>=3 点时）<= 0.10 m；超限不写入 maps.yaml。
+- 神秘地图（unofficial_mystery）关闭两类标定，不允许写入变换。
 """
-import argparse, csv, io, math, sys
+from __future__ import annotations
+
+import argparse
+import csv
+import math
+import sys
 from pathlib import Path
 
+import yaml
+
 TOOLS = Path(__file__).resolve().parent
-DEFAULT_CONFIG = TOOLS.parent / "src/bbt_decide/config/decision.yaml"
+DEFAULT_MAPS_YAML = TOOLS.parent / "src/bbt_decide/config/maps.yaml"
+DEFAULT_MAX_POINT_RESIDUAL = 0.05
+DEFAULT_MAX_LOO_RESIDUAL = 0.10
 
 
-def team_field_point(point, team, reference="red"):
-    """把配置参考阵营的场地坐标换成指定阵营的场地坐标。"""
-    if reference == "none" or team == reference:
-        return point
-    return (28.0 - point[0], 15.0 - point[1])
-
-
-def load_field(path):
-    """用**洞中心**当对齐基准：场地系坐标取自 decision.yaml 的 tunnels[].center。"""
-    import yaml
-    with io.open(path, encoding="utf-8") as stream:
-        doc = yaml.safe_load(stream)
-    out = {}
-    for t in doc.get("tunnels", []) or []:
-        c = t.get("center")
-        if c and len(c) == 2:
-            out[t.get("name", "?")] = (float(c[0]), float(c[1]))
+def load_tunnel_centers(maps_yaml: Path, map_type: str) -> dict[str, tuple[float, float]]:
+    doc = yaml.safe_load(maps_yaml.read_text(encoding="utf-8")) or {}
+    maps = doc.get("maps") or {}
+    if map_type not in maps:
+        raise ValueError(f"maps.yaml 中找不到地图 {map_type}")
+    tunnels = ((maps[map_type].get("point_tables") or {}).get("enable_tunnel_true") or {}).get("tunnels") or []
+    out: dict[str, tuple[float, float]] = {}
+    for entry in tunnels:
+        tid = entry.get("id")
+        center = entry.get("center")
+        if tid and isinstance(center, list) and len(center) == 2:
+            out[str(tid)] = (float(center[0]), float(center[1]))
     return out
 
 
-def solve(pairs, use_scale=False, fixed_yaw_deg=None):
-    """最小二乘解 刚体变换（θ, s, tx, ty），把场地系点搬到建图系。"""
+def load_samples_from_profile(maps_yaml: Path, map_type: str) -> list[tuple[str, tuple[float, float], tuple[float, float]]]:
+    doc = yaml.safe_load(maps_yaml.read_text(encoding="utf-8")) or {}
+    maps = doc.get("maps") or {}
+    if map_type not in maps:
+        raise ValueError(f"maps.yaml 中找不到地图 {map_type}")
+    cal = maps[map_type].get("calibration") or {}
+    samples = cal.get("tunnel_center_samples") or []
+    out: list[tuple[str, tuple[float, float], tuple[float, float]]] = []
+    for idx, entry in enumerate(samples):
+        name = str(entry.get("tunnel") or f"sample_{idx + 1}")
+        off = entry.get("official_center_xy")
+        fmap = entry.get("field_map_center_xy")
+        if not (isinstance(off, list) and len(off) == 2 and isinstance(fmap, list) and len(fmap) == 2):
+            raise ValueError(f"tunnel_center_samples[{idx}] 坐标格式错误")
+        p = (float(off[0]), float(off[1]))
+        q = (float(fmap[0]), float(fmap[1]))
+        if not all(math.isfinite(v) for v in (*p, *q)):
+            raise ValueError(f"tunnel_center_samples[{idx}] 含非有限坐标")
+        out.append((name, p, q))
+    return out
+
+
+def load_pairs_from_csv(csv_path: Path, tunnel_centers: dict[str, tuple[float, float]]) -> list[tuple[str, tuple[float, float], tuple[float, float]]]:
+    out: list[tuple[str, tuple[float, float], tuple[float, float]]] = []
+    with csv_path.open("r", encoding="utf-8") as stream:
+        for row in csv.DictReader(stream):
+            name = (row.get("id") or row.get("tunnel") or "").strip()
+            ox = (row.get("official_x") or row.get("field_x") or "").strip()
+            oy = (row.get("official_y") or row.get("field_y") or "").strip()
+            if ox and oy:
+                p = (float(ox), float(oy))
+            elif name in tunnel_centers:
+                p = tunnel_centers[name]
+            else:
+                raise ValueError(f"标定点 {name or '(无 id)'} 不在过洞表里；请补充 official_x,official_y")
+            q = (float(row["map_x"]), float(row["map_y"]))
+            if not all(math.isfinite(v) for v in (*p, *q)):
+                raise ValueError(f"标定点 {name or '(无 id)'} 含非有限坐标")
+            out.append((name or f"anchor_{len(out) + 1}", p, q))
+    return out
+
+
+def solve(pairs: list[tuple[tuple[float, float], tuple[float, float]]],
+          use_scale: bool = False,
+          fixed_yaw_deg: float | None = None) -> tuple[float, float, float, float]:
+    """最小二乘求解官方图 -> Nav2 map 相似变换 (theta_rad, scale, tx, ty)。"""
     n = len(pairs)
+    if n < 1:
+        raise ValueError("至少需要 1 对标定点")
     if n < 2 and fixed_yaw_deg is None:
-        raise ValueError("单个标定点必须同时提供已知 map 朝向 --dyaw-deg")
+        raise ValueError("单个标定点必须同时提供 --dyaw-deg")
     if fixed_yaw_deg is not None and not math.isfinite(fixed_yaw_deg):
         raise ValueError("--dyaw-deg 必须是有限数字")
+
     px = sum(p[0] for p, _ in pairs) / n
     py = sum(p[1] for p, _ in pairs) / n
     qx = sum(q[0] for _, q in pairs) / n
     qy = sum(q[1] for _, q in pairs) / n
-    num = den = 0.0
-    sxx = 0.0
-    for (p, q) in pairs:
+    num = den = sxx = 0.0
+    for p, q in pairs:
         ax, ay = p[0] - px, p[1] - py
         bx, by = q[0] - qx, q[1] - qy
-        num += ax * by - ay * bx          # 叉积：解 θ
-        den += ax * bx + ay * by          # 点积
+        num += ax * by - ay * bx
+        den += ax * bx + ay * by
         sxx += ax * ax + ay * ay
     if n >= 2 and fixed_yaw_deg is None and sxx <= 1e-12:
         raise ValueError("标定点必须分布在不同位置，才能解旋转")
-    theta = (math.radians(fixed_yaw_deg) if fixed_yaw_deg is not None
-             else math.atan2(num, den))
-    s = 1.0
+
+    theta = math.radians(fixed_yaw_deg) if fixed_yaw_deg is not None else math.atan2(num, den)
+    scale = 1.0
     if use_scale:
         if sxx <= 1e-12:
-            raise ValueError("标定点没有足够的空间分布，无法诊断尺度")
+            raise ValueError("标定点分布退化，无法解算尺度")
         if fixed_yaw_deg is None:
-            s = math.hypot(num, den) / sxx
+            scale = math.hypot(num, den) / sxx
         else:
             c, sn = math.cos(theta), math.sin(theta)
-            dot = sum((p[0] - px) * (c * (q[0] - qx) + sn * (q[1] - qy)) +
-                      (p[1] - py) * (-sn * (q[0] - qx) + c * (q[1] - qy))
-                      for p, q in pairs)
-            s = dot / sxx
+            dot = sum(
+                (p[0] - px) * (c * (q[0] - qx) + sn * (q[1] - qy))
+                + (p[1] - py) * (-sn * (q[0] - qx) + c * (q[1] - qy))
+                for p, q in pairs
+            )
+            scale = dot / sxx
+        if not math.isfinite(scale) or scale <= 0.0:
+            raise ValueError("解出的尺度必须为正有限数，请检查标定点或 --dyaw-deg")
+
     c, sn = math.cos(theta), math.sin(theta)
-    tx = qx - s * (c * px - sn * py)
-    ty = qy - s * (sn * px + c * py)
-    return theta, s, tx, ty
+    tx = qx - scale * (c * px - sn * py)
+    ty = qy - scale * (sn * px + c * py)
+    return theta, scale, tx, ty
 
 
-def residuals(pairs, theta, s, tx, ty):
-    """每对点的对齐残差（m），超 5 cm 大概率是标错了。"""
+def residuals(pairs: list[tuple[tuple[float, float], tuple[float, float]]],
+              theta: float, scale: float, tx: float, ty: float) -> list[float]:
     c, sn = math.cos(theta), math.sin(theta)
-    out = []
-    for (p, q) in pairs:
-        mx = s * (c * p[0] - sn * p[1]) + tx
-        my = s * (sn * p[0] + c * p[1]) + ty
+    out: list[float] = []
+    for p, q in pairs:
+        mx = scale * (c * p[0] - sn * p[1]) + tx
+        my = scale * (sn * p[0] + c * p[1]) + ty
         out.append(math.hypot(mx - q[0], my - q[1]))
     return out
 
 
-def write_yaml(cfg_path, dx, dy, dyaw, key="field_to_map"):
-    """把指定阵营的场地→map 变换写进 decision.yaml。"""
-    import yaml
-    with io.open(cfg_path, encoding="utf-8") as stream:
-        s = stream.read()
-    block = (f"{key}:\n  enabled: true\n  dx: {dx:.4f}\n"
-             f"  dy: {dy:.4f}\n  dyaw_deg: {dyaw:.4f}\n")
-    root = yaml.compose(s)
+def leave_one_out_residuals(pairs: list[tuple[tuple[float, float], tuple[float, float]]],
+                            use_scale: bool = False,
+                            fixed_yaw_deg: float | None = None) -> list[float]:
+    if len(pairs) < 3:
+        return []
+    out: list[float] = []
+    for idx in range(len(pairs)):
+        subset = pairs[:idx] + pairs[idx + 1:]
+        theta, scale, tx, ty = solve(subset, use_scale=use_scale, fixed_yaw_deg=fixed_yaw_deg)
+        out.append(residuals([pairs[idx]], theta, scale, tx, ty)[0])
+    return out
+
+
+def _find_map_entry(mapping: yaml.MappingNode, key: str) -> tuple[yaml.ScalarNode, yaml.Node] | None:
+    for k, v in mapping.value:
+        if isinstance(k, yaml.ScalarNode) and k.value == key:
+            return k, v
+    return None
+
+
+def write_maps_transform(maps_yaml: Path, map_type: str, scale: float,
+                         rotation_deg: float, tx: float, ty: float) -> None:
+    text = maps_yaml.read_text(encoding="utf-8")
+    root = yaml.compose(text)
     if not isinstance(root, yaml.MappingNode):
-        sys.exit("配置必须是 YAML mapping")
-    entries = [(k, v) for k, v in root.value if k.value == key]
-    if len(entries) > 1:
-        sys.exit(f"配置包含重复的 {key} 块，请先合并")
-    if entries:
-        k, v = entries[0]
-        if v.start_mark.index < k.end_mark.index:
-            sys.exit(f"{key} 使用 YAML alias，请先展开为独立标定块")
-        end = v.end_mark.index
-        if isinstance(v, yaml.MappingNode) and not v.flow_style and v.value:
-            # block mapping 的 end_mark 包含随后注释；标定块只替换到最后一个值。
-            end = v.value[-1][1].end_mark.index
-        new = s[:k.start_mark.index] + block + s[end:]
-    elif key == "blue_field_to_map":
-        # 插在 root mapping 末尾、文档结束标记 (...) 之前。
-        end = root.end_mark.index
-        new = s[:end].rstrip("\n") + "\n" + block + s[end:]
+        raise ValueError("maps.yaml 根节点必须是 YAML mapping")
+    maps_entry = _find_map_entry(root, "maps")
+    if not maps_entry or not isinstance(maps_entry[1], yaml.MappingNode):
+        raise ValueError("maps.yaml 缺少 maps 映射")
+    prof_entry = _find_map_entry(maps_entry[1], map_type)
+    if not prof_entry or not isinstance(prof_entry[1], yaml.MappingNode):
+        raise ValueError(f"maps.yaml 中找不到地图 {map_type}")
+    cal_entry = _find_map_entry(prof_entry[1], "calibration")
+    if not cal_entry or not isinstance(cal_entry[1], yaml.MappingNode):
+        raise ValueError(f"地图 {map_type} 缺少 calibration 块")
+
+    cal_node = cal_entry[1]
+    tf_entry = _find_map_entry(cal_node, "transform")
+    formatted = (
+        f"transform: {{scale: {scale:.6f}, rotation_deg: {rotation_deg:.6f}, "
+        f"translation: [{tx:.6f}, {ty:.6f}]}}"
+    )
+    if tf_entry:
+        k_node, v_node = tf_entry
+        if v_node.start_mark.index < k_node.end_mark.index:
+            raise ValueError("transform 使用了 YAML alias，请先展开后再写入")
+        end = v_node.end_mark.index
+        if isinstance(v_node, yaml.MappingNode) and not v_node.flow_style and v_node.value:
+            end = v_node.value[-1][1].end_mark.index
+        new_text = text[:k_node.start_mark.index] + formatted + text[end:]
     else:
-        sys.exit("没找到 field_to_map 块（yaml 里没有这一段的话手工加上再跑）")
-    if not new.endswith("\n"):
-        new += "\n"
-    # 例如被其他块引用的 anchor 不能因替换而留下悬空 alias；失败时保留原文件。
-    yaml.safe_load(new)
-    with io.open(cfg_path, "w", encoding="utf-8") as stream:
-        stream.write(new)
-    print(f"已写入 {cfg_path}")
+        indent = " " * cal_node.value[0][0].start_mark.column if cal_node.value else "      "
+        insert_at = cal_node.value[-1][1].end_mark.index if cal_node.value else cal_node.end_mark.index
+        line_end = text.find("\n", insert_at)
+        insert_at = line_end if line_end != -1 else len(text)
+        new_text = text[:insert_at] + f"\n{indent}{formatted}" + text[insert_at:]
+
+    if not new_text.endswith("\n"):
+        new_text += "\n"
+    yaml.safe_load(new_text)
+    maps_yaml.write_text(new_text, encoding="utf-8")
 
 
-def main():
+def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("pairs", help="对应表 csv：id,map_x,map_y（id = 洞名）")
-    ap.add_argument("--config", default=str(DEFAULT_CONFIG), help="decision.yaml 路径")
-    ap.add_argument("--write", action="store_true", help="把解算结果写进 yaml")
-    ap.add_argument("--scale", action="store_true", help="同时解缩放（诊断用，不写进 yaml）")
-    ap.add_argument("--team", choices=("red", "blue"), default="red",
-                    help="标定哪一方的 map；blue 会先将场地点按 (28-x,15-y) 换边")
-    ap.add_argument("--dyaw-deg", type=float,
-                    help="已知 map 朝向（度）；允许只用一个原点标定平移")
+    ap.add_argument("pairs", nargs="?", help="可选 CSV 对应表：id,map_x,map_y（省略时从 maps.yaml 的 tunnel_center_samples 读取）")
+    ap.add_argument("--maps", default=str(DEFAULT_MAPS_YAML), help="maps.yaml 路径")
+    ap.add_argument("--map-type", choices=("UC", "UL"), default="UC", help="地图类型（神秘地图关闭标定）")
+    ap.add_argument("--write", action="store_true", help="残差合格后把变换写入 maps.yaml")
+    ap.add_argument("--scale", action="store_true", help="同时解算相似缩放（默认固定 1.0）")
+    ap.add_argument("--dyaw-deg", type=float, help="已知角度时允许单点标定平移")
+    ap.add_argument("--max-point-residual", type=float, default=DEFAULT_MAX_POINT_RESIDUAL)
+    ap.add_argument("--max-loo-residual", type=float, default=DEFAULT_MAX_LOO_RESIDUAL)
     args = ap.parse_args()
 
-    field = load_field(args.config)
-    import yaml
-    with io.open(args.config, encoding="utf-8") as stream:
-        reference = (yaml.safe_load(stream) or {}).get("geometry_reference", "none")
-    pairs = []
-    names = []
-    with io.open(args.pairs, encoding="utf-8") as f:
-        for row in csv.DictReader(f):
-            name = (row.get("id") or "").strip()
-            if row.get("field_x", "").strip() and row.get("field_y", "").strip():
-                p = (float(row["field_x"]), float(row["field_y"]))
-            elif name in field:
-                p = field[name]
-            else:
-                sys.exit(f"标定点 {name or '(无 id)'} 不在洞表中；非洞锚点请填写 field_x,field_y")
-            q = (float(row["map_x"]), float(row["map_y"]))
-            if not all(math.isfinite(v) for v in (*p, *q)):
-                sys.exit(f"标定点 {name or '(无 id)'} 坐标必须是有限数字")
-            p = team_field_point(p, args.team, reference)
-            pairs.append((p, q))
-            names.append(name or f"anchor_{len(names)+1}")
-    if len(pairs) < 1:
-        sys.exit("至少要 1 对标定点")
-
+    maps_path = Path(args.maps)
     try:
-        theta, s, tx, ty = solve(pairs, use_scale=args.scale,
-                                 fixed_yaw_deg=args.dyaw_deg)
-    except ValueError as e:
-        sys.exit(str(e))
-    dyaw = math.degrees(theta)
-    print(f"dx={tx:.4f} m  dy={ty:.4f} m  dyaw={dyaw:.4f}°")
-    if args.scale:
-        print(f"scale={s:.5f}（≠1 说明建图有尺度漂移，先查建图再谈对齐）")
+        if args.pairs:
+            centers = load_tunnel_centers(maps_path, args.map_type)
+            named_pairs = load_pairs_from_csv(Path(args.pairs), centers)
+        else:
+            named_pairs = load_samples_from_profile(maps_path, args.map_type)
+            if not (2 <= len(named_pairs) <= 6):
+                raise ValueError(f"tunnel_center_samples 需要 2 到 6 条，当前有 {len(named_pairs)} 条")
+        pairs = [(p, q) for _, p, q in named_pairs]
+        theta, scale, tx, ty = solve(pairs, use_scale=args.scale, fixed_yaw_deg=args.dyaw_deg)
+    except ValueError as exc:
+        sys.exit(str(exc))
 
-    res = residuals(pairs, theta, s, tx, ty)
-    for name, r in zip(names, res):
-        flag = "  ← 超 5 cm，查这个点" if r > 0.05 else ""
-        print(f"  残差 {name}: {r * 100:.1f} cm{flag}")
+    rot_deg = math.degrees(theta)
+    pt_res = residuals(pairs, theta, scale, tx, ty)
+    loo_res = leave_one_out_residuals(pairs, use_scale=args.scale, fixed_yaw_deg=args.dyaw_deg)
+
+    print(f"[{args.map_type}] scale={scale:.6f}  rotation_deg={rot_deg:.4f}  translation=[{tx:.4f}, {ty:.4f}]")
+    for (name, _, _), err in zip(named_pairs, pt_res):
+        print(f"  点残差 {name}: {err:.4f} m")
+    for (name, _, _), err in zip(named_pairs, loo_res):
+        print(f"  留一残差 {name}: {err:.4f} m")
+
+    if any(r > args.max_point_residual for r in pt_res):
+        sys.exit(f"点残差超过验收阈值 {args.max_point_residual:.3f} m，拒绝生成变换")
+    if any(r > args.max_loo_residual for r in loo_res):
+        sys.exit(f"留一残差超过验收阈值 {args.max_loo_residual:.3f} m，拒绝生成变换")
 
     if args.write:
-        if args.scale and abs(s - 1.0) > 0.005:
-            sys.exit("带缩放的结果不写 yaml（field_to_map 不支持 scale 字段）")
-        write_yaml(args.config, tx, ty, dyaw,
-                   "field_to_map" if args.team == "red" else "blue_field_to_map")
+        write_maps_transform(maps_path, args.map_type, scale, rot_deg, tx, ty)
+        print(f"已写入 {maps_path} -> maps.{args.map_type}.calibration.transform")
     else:
-        print("(加 --write 写进 yaml)")
+        print("(加 --write 写入 maps.yaml)")
 
 
 if __name__ == "__main__":

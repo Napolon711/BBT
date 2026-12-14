@@ -1,5 +1,7 @@
 # 坐标管线（BBT 适配版）
 
+> **外部仓库 `Jiu-xiao/rmsim` 使用边界（所有者 2026-11-29 定，2026-11-30 更新）**：上游仓库 `Jiu-xiao/rmsim` **本身只读**——严禁对它做任何改写、删改或提交，严禁向它推送任何内容。本机 clone 可拉取、使用、修改；**rmsim 的代码如果能改善我们的仿真，可以进入我们的仓库**（所有者 2026-11-30 原话，取代 2026-11-29 的"衍生成果不进任何仓库"）。唯一的红线：**仿真相关内容（含 rmsim 衍生内容）不得上传 GitHub——不上传就不算外传**；在所有者明确指示之前，不向任何 GitHub 仓库推送仿真内容，其代码、场地、资产也不发布到 GitHub 或其他公开位置。本文档中涉及 rmsim 的任何需求、设计或验证步骤均受此边界约束。
+
 整理日期：2026-11-29。本文由 27BT-UC《坐标处理约定》按 BBT 设计要求改编，从属于 [decision-logic.md](decision-logic.md)。该文第 4 节定义的 `maps.yaml` 结构、地图级标定开关和 `tunnel_center_samples` 样本输入是本文的上位约束；各图的坐标框架、标定公式与拟合方式仍属该文第 15.1 条待定项，本文不补设公式，也不新增定位质量检查、接收超时或等待定位流程。
 
 ## 1. 坐标框架
@@ -7,13 +9,13 @@
 | 框架 | 定义 | BBT 约束 |
 | --- | --- | --- |
 | 官方场地坐标 | 裁判/电控下发的业务坐标所用框架；UC 官方图为固定红方参考 28×15 m | 每张地图的米制原点与轴向由该图 profile 显式给出，总宽高不是必填输入（[decision-logic.md](decision-logic.md) 第 12 节差异表） |
-| 己方 `decision` 坐标 | 固定己方视角，沿用己方模板数值 | 六张点表坐标与 region 多边形均以米记录，不随阵营旋转；UC/UL 点表源坐标框架待定（第 15.1 条） |
+| 己方 `decision` 坐标 | 固定己方视角，沿用己方模板数值 | 六张点表坐标与 region 多边形均以米记录，不随阵营旋转；UC/UL 点表坐标与 region 多边形使用官方图坐标系（第 15.1 条） |
 | Nav2 `map` 坐标 | 定位输出与 Nav2 使用的框架 | 原点为部署约定，不是补给点原点，也不是每次开机位置；每场复用同一 map 基准并完成重定位 |
 
 ## 2. A 的坐标职责
 
 - A 从显式运行参数 `own_team: red|blue` 获得阵营。该参数无默认值、本局只读、换边须重启运行；只提供给 A/决策，不选择地图或点表（[decision-logic.md](decision-logic.md) 第 4.1 节）。
-- UC 官方图基线：红方官方位置直接使用；蓝方绝对位置按 `(28-x, 15-y)` 变换。其余地图的红蓝变换随该图 profile 坐标框架确认后冻结，不自行套用 28×15 公式。
+- UC 官方图基线：红方官方位置直接使用；蓝方绝对位置按 `(28-x, 15-y)` 变换。操作手目标坐标只在 UC 比赛中下发；其他地图上裁判系统一直下发 `(0,0)`，A 判为无目标，因此其余地图不需要红蓝变换公式。是否做红蓝转换由地图 profile 的 `enable_red_blue_calibration` 控制（UC/UL 开启，神秘地图关闭），它与 map 标定无关。
 - A 将裁判状态中的红/蓝侧业务字段映射为 own/enemy 语义后经 `/referee/state` 发布；该消息不含原始 `map_target_x/y`，另含 A 产生的 `has_operator_target`、`operator_target_x/y`（己方 `decision` 坐标）。
 - A 在原始官方坐标中按 `(0,0)` 协议判定操作手目标存在性，之后再做阵营变换；变换后的坐标即使为 `(0,0)` 也有效。
 - A 不加载、不计算 map 标定。
@@ -21,11 +23,11 @@
 ## 3. B 的坐标职责
 
 - B 读取 `/odom`（Nav2 `map` 系位姿），按所选地图 profile 的标定开关转换坐标：UC/UL 两项地图级标定开启，输入为该图 2–6 条 `tunnel_center_samples`；神秘非官方地图固定关闭两类标定，不应用任何标定。
-- UC 基线的变换形式为唯一相似变换：`p_decision = scale · R(theta) · p_map + translation`，逆变换 `p_map = R(-theta) · (p_decision - translation) / scale`。变换不随阵营变化，缩放不作用于角度。同一批洞中心样本拟同时作为红蓝标定与官方图到 map 标定的共同输入，拟合公式、执行节点和组合顺序属 [decision-logic.md](decision-logic.md) 第 15.1 条待定项。
-- B 将转换后的本车位姿经 `/sentry_pose`（`nav_msgs/Odometry`，`header.frame_id=decision`）交给 D；位置应用相似变换，姿态左乘标定 yaw 旋转。该话题只提供位姿，不提供转换后的速度或协方差。
+- UC 基线的变换形式为唯一相似变换（官方图 `decision` 系 → Nav2 `map` 系）：`p_map = scale · R(rotation_deg) · p_decision + translation`，逆变换 `p_decision = R(-rotation_deg) · (p_map - translation) / scale`。变换不随阵营变化，缩放不作用于角度。这份变换红蓝两局共用同一份，不随阵营重算；洞中心样本只用于拟合它，拟合公式与验收阈值见 [decision-logic.md](decision-logic.md) 第 4 节与第 15.1 条。
+- B 将转换后的本车位姿经 `/sentry_pose`（`nav_msgs/Odometry`，`header.frame_id=decision`）交给 D；位置应用逆相似变换，姿态左乘标定逆 yaw 旋转（`-rotation_deg`）。该话题只提供位姿，不提供转换后的速度或协方差。
 - B 从 A 的 `/referee/state` 读取操作手目标（已是己方 `decision` 坐标），不做红蓝变换，只按所选地图标定转为 Nav2 `map` 目标。
 - 换阵营不重算、不旋转、不替换标定；同一物理点在红蓝两场比赛中得到相同 map 目标。官方场地上的实际位置随阵营对称，该变化已由部署约定及 A 的输入转换处理。
-- 操作手坐标与本车转换位姿共用同一区域分类过程（[decision-logic.md](decision-logic.md) 第 4 节 priority 多边形规则）。
+- 操作手坐标与本车转换位姿共用同一区域分类过程（[decision-logic.md](decision-logic.md) 第 4 节的多边形分类规则）。
 
 ## 4. 操作手 `(0,0)` 协议
 

@@ -39,7 +39,7 @@ jobs:
             --event-handlers console_direct+
 
       - name: Compile Python tools
-        run: python3 -m compileall -q tools src/ros2_libxr/scripts
+        run: python3 -m compileall -q tools
 
       - name: Run existing tests
         run: |

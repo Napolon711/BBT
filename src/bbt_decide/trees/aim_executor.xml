@@ -1,0 +1,11 @@
+<?xml version="1.0"?>
+<!-- C节点长期缓存命令并以20 ms定时器重传；本子树由Main调用，推进匹配回执的上报。 -->
+<root BTCPP_format="4">
+  <BehaviorTree ID="AimExecutorSubTree">
+    <ReactiveSequence name="读取自瞄意图转发并上报回执">
+      <ReadAimIntent name="读取C当前自瞄意图" command="{aim_command}"/>
+      <ForwardAimCommandUntilReceived name="转发C命令直到收到" command="{aim_command}"/>
+      <ReportAimReceipt name="上报C自瞄已收回执" command="{aim_command}"/>
+    </ReactiveSequence>
+  </BehaviorTree>
+</root>

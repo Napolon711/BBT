@@ -11,15 +11,16 @@ import time
 
 import rclpy
 from rclpy.executors import SingleThreadedExecutor
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rm2027_interfaces.msg import (
     AimCommand,
     AimReceipt,
     RefereeIntent,
     RefereeResult,
+    RefereeState,
+    RefereeSummary,
     SentryCommand,
-    SentryInfo,
 )
-from std_msgs.msg import Float64MultiArray, Int32MultiArray, String
 
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 rclpy.init()
@@ -27,48 +28,59 @@ node = rclpy.create_node("bbt_executor_integration_test")
 executor = SingleThreadedExecutor()
 executor.add_node(node)
 
-results, commands, receipts, attack_commands = [], [], [], []
-node.create_subscription(RefereeResult, "/referee/result", results.append, 20)
-node.create_subscription(SentryCommand, "/referee/sentry_command", commands.append, 20)
-node.create_subscription(AimReceipt, "/aim_executor/result", receipts.append, 20)
-node.create_subscription(
-    Int32MultiArray, "/sentry/attack_cmd", lambda msg: attack_commands.append(list(msg.data)), 20
+aim_qos = QoSProfile(
+    depth=10,
+    reliability=ReliabilityPolicy.RELIABLE,
+    durability=DurabilityPolicy.VOLATILE,
 )
-summary_pub = node.create_publisher(Float64MultiArray, "/referee/summary", 10)
-info_pub = node.create_publisher(SentryInfo, "/referee/sentry_info", 10)
+
+states, results, commands = [], [], []
+aim_commands, aim_results = [], []
+
+node.create_subscription(RefereeState, "/referee/state", states.append, 10)
+node.create_subscription(RefereeResult, "/referee/result", results.append, 20)
+node.create_subscription(SentryCommand, "/ref_tx", commands.append, 20)
+node.create_subscription(AimCommand, "/aim_executor/command", aim_commands.append, aim_qos)
+node.create_subscription(AimReceipt, "/aim_executor/result", aim_results.append, aim_qos)
+
+summary_pub = node.create_publisher(RefereeSummary, "/referee/summary", 1)
 intent_pub = node.create_publisher(RefereeIntent, "/referee/intent", 10)
-aim_pub = node.create_publisher(AimCommand, "/aim_executor/intent", 10)
-source_pub = node.create_publisher(String, "/sentry/data_source", 10)
-
-summary = Float64MultiArray(data=[
-    3.0, 400.0, 400.0, 200.0, 1000.0, 1000.0, 0.0, 1.0,
-    100.0, 10000.0, 5000.0, 300.0, 0.0, 600.0,
-])
-info = SentryInfo()
-info.exchanged_projectile_allowance = 100
-info.remote_allowance_exchange_times = 3
-info.remote_hp_exchange_times = 2
-info.can_free_respawn = False
-info.can_buy_respawn = False
-info.respawn_cost_coin = 0
-info.out_of_combat = True
-info.team_allowance_exchangeable = 500
-info.posture = 1
+aim_intent_pub = node.create_publisher(AimCommand, "/aim_executor/intent", aim_qos)
+aim_receipt_pub = node.create_publisher(AimReceipt, "/aim_executor/receipt", aim_qos)
 
 
-def pump(seconds, publish_states=True):
+def make_summary():
+    s = RefereeSummary()
+    s.referee_alive = True
+    s.game_progress = 4
+    s.remain_hp = 400
+    s.max_hp = 400
+    s.exchanged_bullet_num = 100
+    s.exchanged_bullet_times = 1
+    s.exchanged_blood_times = 2
+    s.current_state = 3
+    s.posture_strengthened = False
+    s.out_of_combat = True
+    s.team_allowance_left = 500
+    s.bullet_17_remain = 200
+    s.remaining_gold_coin = 500
+    s.outpost_r_hp = 1500
+    s.outpost_b_hp = 1400
+    s.outpost_r_control = 0
+    s.outpost_b_control = 2
+    return s
+
+
+def spin(seconds):
     end = time.monotonic() + seconds
     while time.monotonic() < end:
-        if publish_states:
-            summary_pub.publish(summary)
-            info_pub.publish(info)
         executor.spin_once(timeout_sec=0.02)
 
 
 def wait_until(predicate, seconds, label):
     end = time.monotonic() + seconds
     while time.monotonic() < end:
-        pump(0.05)
+        executor.spin_once(timeout_sec=0.02)
         if predicate():
             return
     raise AssertionError("timeout waiting for " + label)
@@ -87,153 +99,114 @@ def stop(proc):
 
 referee_proc = aim_proc = None
 try:
+    # A 参数校验：缺失 own_team 必须拒绝启动
+    bad = subprocess.run([sys.argv[1]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=3)
+    assert bad.returncode != 0, "A must fail without own_team"
+
     referee_proc = subprocess.Popen([
-        sys.argv[1], "--ros-args", "-p", "own_team:=red", "-p", "data_source:=real"
+        sys.argv[1], "--ros-args", "-p", "own_team:=blue", "-p", "enable_red_blue_calibration:=true"
     ])
-    aim_proc = subprocess.Popen([
-        sys.argv[2], "--ros-args", "-p", "data_source:=real",
-        "-p", "attack_cmd_hz:=20.0", "-p", "require_match:=true",
-        "-p", "summary_stale_ms:=200.0"
-    ])
+    aim_proc = subprocess.Popen([sys.argv[2]])
+
     wait_until(
         lambda: summary_pub.get_subscription_count() >= 1
-        and info_pub.get_subscription_count() >= 1
         and intent_pub.get_subscription_count() >= 1
-        and aim_pub.get_subscription_count() >= 1,
+        and aim_intent_pub.get_subscription_count() >= 1
+        and aim_receipt_pub.get_subscription_count() >= 1,
         5.0,
         "executor subscriptions",
     )
 
-    # C does not fire before game_progress=4. Once active, it publishes an
-    # autonomous-fire frame every timer period without waiting for B.
-    assert not attack_commands, "C fired before the match gate opened"
-    summary.data[0] = 4.0
-    wait_until(lambda: [0, 0, 1, 1] in attack_commands, 1.0, "autonomous fire start")
-    periodic_start = len(attack_commands)
-    pump(0.4)
-    assert len(attack_commands) >= periodic_start + 5, "C did not fire continuously at 20 Hz"
-    assert all(data == [0, 0, 1, 1] for data in attack_commands)
-    publishers = node.get_publishers_info_by_topic("/sentry/attack_cmd")
-    assert {item.node_name for item in publishers} == {"bbt_aim_executor"}
+    # 1. A 投影 /referee/state：蓝方换边 + 原始 (0,0) 无操作手目标判定
+    summary = make_summary()
+    summary.map_target_x = 0.0
+    summary.map_target_y = 0.0
+    summary.heavy_x = 4.0
+    summary.heavy_y = 5.0
+    summary_pub.publish(summary)
+    wait_until(lambda: len(states) >= 1, 2.0, "blue state projection")
+    st = states[-1]
+    assert not st.has_operator_target
+    assert st.outpost_own_hp == 1400 and st.outpost_enemy_hp == 1500
+    assert st.outpost_own_control == 2 and st.outpost_enemy_control == 0
+    assert abs(st.heavy_x - 24.0) < 1e-4 and abs(st.heavy_y - 10.0) < 1e-4
 
-    # A stale referee summary withdraws autonomous firing; refreshing game=4
-    # starts it again on the next timer periods.
-    pump(0.45, publish_states=False)
-    assert attack_commands[-1] == [0, 0, 0, 0]
-    stopped = len(attack_commands)
-    pump(0.2, publish_states=False)
-    assert len(attack_commands) == stopped
-    pump(0.3)
-    assert attack_commands[-1] == [0, 0, 1, 1]
+    # 有效操作手目标在蓝方转换为 (28-x, 15-y)
+    summary.map_target_x = 28.0
+    summary.map_target_y = 15.0
+    summary_pub.publish(summary)
+    wait_until(lambda: len(states) >= 2, 2.0, "blue operator target projection")
+    assert states[-1].has_operator_target
+    assert abs(states[-1].operator_target_x - 0.0) < 1e-4
+    assert abs(states[-1].operator_target_y - 0.0) < 1e-4
 
-    # Invalid rule intent is rejected inside A; the decision process never builds
-    # SentryCommand or owns purchase retry/validation.
-    invalid = RefereeIntent(request_id=11, operation=RefereeIntent.AMMO, amount=90)
-    intent_pub.publish(invalid)
-    wait_until(lambda: any(r.request_id == 11 for r in results), 1.0, "invalid rejection")
-    assert next(r for r in results if r.request_id == 11).status == RefereeResult.REJECTED
-    assert not [c for c in commands if c.remote_allowance_times > 3]
-
-    accepted = RefereeIntent(request_id=12, operation=RefereeIntent.AMMO, amount=100)
-    intent_pub.publish(accepted)
-    wait_until(lambda: any(r.request_id == 12 for r in results), 1.0, "accept result")
-    wait_until(
-        lambda: any(c.remote_allowance_times == 4 and c.remote_hp_times == 2 for c in commands),
-        1.0,
-        "purchase command",
-    )
-    before_retry = len(commands)
-    wait_until(lambda: len(commands) >= before_retry + 2, 1.2, "purchase retransmits")
-    assert all(c.remote_allowance_times == 4 for c in commands[-3:])
-
-    # Duplicate delivery is idempotent: accepted is replayed, but no second request
-    # enters A and command counters do not jump.
-    for _ in range(3):
-        intent_pub.publish(accepted)
-        pump(0.05)
-    assert all(r.status == RefereeResult.ACCEPTED
-               for r in results if r.request_id == 12)
-    assert all(c.remote_allowance_times == 4 for c in commands)
-
-    info.remote_allowance_exchange_times = 4
-    info_pub.publish(info)
+    # 2. A 三槽与 LOCAL_AMMO / REMOTE_AMMO / POSTURE
+    req_local = RefereeIntent(request_id=101, operation=RefereeIntent.LOCAL_AMMO, ammo_amount=50)
+    intent_pub.publish(req_local)
+    wait_until(lambda: any(c.buy_bullet_num == 150 for c in commands), 2.0, "LOCAL_AMMO /ref_tx")
+    summary.exchanged_bullet_num = 150
     summary_pub.publish(summary)
     wait_until(
-        lambda: any(r.request_id == 12 and r.status == RefereeResult.COMPLETED for r in results),
-        1.0,
-        "purchase completion",
+        lambda: any(r.request_id == 101 and r.status == RefereeResult.SUCCEEDED for r in results),
+        2.0,
+        "LOCAL_AMMO SUCCEEDED",
     )
 
-    # B intents remain acknowledged for compatibility, but never gate the
-    # autonomous-fire timer or alter its payload.
-    fire_start = len(attack_commands)
-    aim = AimCommand(request_id=21, target_type=2, target_id=1, fire=True, free_fire=False)
-    aim_pub.publish(aim)
-    wait_until(lambda: any(r.request_id == 21 for r in receipts), 1.0, "aim receipt")
-    pump(0.25)
-    assert len(attack_commands) >= fire_start + 4
-    assert all(data == [0, 0, 1, 1] for data in attack_commands[fire_start:])
-    receipt_count = sum(r.request_id == 21 for r in receipts)
-    aim.target_id = 9
-    aim_pub.publish(aim)
-    pump(0.2)
-    assert sum(r.request_id == 21 for r in receipts) == receipt_count
-
-    # Even an explicit stop intent cannot disable C's autonomous-fire policy
-    # while match/source safety remains valid.
-    stop_command = AimCommand(request_id=22, target_type=0, target_id=0,
-                              fire=False, free_fire=False)
-    stop_start = len(attack_commands)
-    aim_pub.publish(stop_command)
-    pump(0.3)
-    assert len(attack_commands) >= stop_start + 5
-    assert all(data == [0, 0, 1, 1] for data in attack_commands[stop_start:])
-
-    # A real deployment that sees a simulated source withdraws purchases and C's
-    # retained attack authority. No purchase intent is accepted after the guard.
-    revive_summary = Float64MultiArray(data=list(summary.data))
-    revive_summary.data[1] = 0.0
-    revive_summary.data[4] = 0.0
-    summary = revive_summary
-    info.can_free_respawn = True
-    info.can_buy_respawn = False
-    pump(0.2)
-    revive = RefereeIntent(request_id=31, operation=RefereeIntent.REVIVE, amount=1)
-    intent_pub.publish(revive)
-    wait_until(lambda: any(r.request_id == 31 for r in results), 1.0, "revive result")
-    revive_result = next(r for r in results if r.request_id == 31)
-    assert revive_result.status == RefereeResult.ACCEPTED, revive_result
+    # POSTURE 与 REMOTE_AMMO，同时验证 1.1s 超时 FAILED
+    req_posture = RefereeIntent(
+        request_id=102, operation=RefereeIntent.POSTURE,
+        posture=RefereeIntent.DEFENCE, strengthened=True,
+    )
+    req_remote = RefereeIntent(request_id=103, operation=RefereeIntent.REMOTE_AMMO)
+    intent_pub.publish(req_posture)
+    intent_pub.publish(req_remote)
     wait_until(
-        lambda: any(c.confirm_respawn for c in commands),
-        1.0,
-        "revive confirmation command",
+        lambda: any(c.state == 5 and c.remote_buy_bullet_times == 2 for c in commands),
+        2.0,
+        "POSTURE + REMOTE_AMMO /ref_tx",
+    )
+    summary.current_state = 2
+    summary.posture_strengthened = True
+    summary_pub.publish(summary)
+    wait_until(
+        lambda: any(r.request_id == 102 and r.status == RefereeResult.SUCCEEDED for r in results),
+        2.0,
+        "POSTURE SUCCEEDED",
+    )
+    # 超过 1.1s 窗口后 REMOTE_AMMO 判 FAILED
+    wait_until(
+        lambda: any(r.request_id == 103 and r.status == RefereeResult.FAILED for r in results),
+        2.5,
+        "REMOTE_AMMO timeout FAILED",
     )
 
-    wait_until(lambda: source_pub.get_subscription_count() >= 2, 2.0, "source guard subscribers")
-    source_pub.publish(String(data="sim"))
-    pump(0.3)
-    assert any(r.request_id == 31 and r.status == RefereeResult.FAILED for r in results)
-    assert not commands[-1].confirm_respawn and not commands[-1].confirm_buy_respawn
-    result_count = len(results)
-    intent_pub.publish(RefereeIntent(request_id=32, operation=RefereeIntent.REVIVE, amount=1))
-    pump(0.3)
-    assert any(r.request_id == 32 and r.status == RefereeResult.REJECTED
-               for r in results[result_count:])
-    attack_count = len(attack_commands)
-    aim_pub.publish(AimCommand(request_id=33, target_type=2, target_id=1,
-                               fire=True, free_fire=False))
-    pump(0.3)
-    assert attack_commands[-1] == [0, 0, 0, 0]
-    stopped_count = len(attack_commands)
-    pump(0.3)
-    assert len(attack_commands) == stopped_count, "source guard must stop periodic fire"
+    # 非比赛阶段清零停发 /ref_tx，但仍转发 /referee/state
+    req_timeout_check = RefereeIntent(request_id=104, operation=RefereeIntent.REMOTE_HP)
+    intent_pub.publish(req_timeout_check)
+    summary.game_progress = 5
+    summary_pub.publish(summary)
+    wait_until(
+        lambda: any(r.request_id == 104 and r.status == RefereeResult.FAILED for r in results),
+        2.0,
+        "non-match FAILED cleanup",
+    )
+    count_before = len(commands)
+    spin(0.15)
+    assert len(commands) == count_before, "A must stop publishing /ref_tx outside match"
 
-    assert referee_proc.poll() is None and aim_proc.poll() is None
+    # 3. C 20ms 重传 AimCommand，收到匹配 receipt 后停止并发布 result
+    cmd = AimCommand(request_id=777, target_type=2, target_id=1, fire=True, free_fire=False)
+    aim_intent_pub.publish(cmd)
+    wait_until(lambda: len([c for c in aim_commands if c.request_id == 777]) >= 2, 1.0, "C 20ms retry")
+    aim_receipt_pub.publish(AimReceipt(request_id=777))
+    wait_until(lambda: any(r.request_id == 777 for r in aim_results), 1.0, "C result publish")
+    sent_after_receipt = len([c for c in aim_commands if c.request_id == 777])
+    spin(0.12)
+    assert len([c for c in aim_commands if c.request_id == 777]) == sent_after_receipt
 finally:
-    executor.shutdown()
-    node.destroy_node()
     stop(aim_proc)
     stop(referee_proc)
+    node.destroy_node()
     rclpy.shutdown()
 
-print("PASS: A purchase ownership; C continuous autonomous fire, match/source gates, and sole publisher")
+print("PASS: A and C integration contracts verified")

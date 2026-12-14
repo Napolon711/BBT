@@ -1,10 +1,12 @@
 # BBT 完整设计方案
 
+> **外部仓库 `Jiu-xiao/rmsim` 使用边界（所有者 2026-11-29 定，2026-11-30 更新）**：上游仓库 `Jiu-xiao/rmsim` **本身只读**——严禁对它做任何改写、删改或提交，严禁向它推送任何内容。本机 clone 可拉取、使用、修改；**rmsim 的代码如果能改善我们的仿真，可以进入我们的仓库**（所有者 2026-11-30 原话，取代 2026-11-29 的"衍生成果不进任何仓库"）。唯一的红线：**仿真相关内容（含 rmsim 衍生内容）不得上传 GitHub——不上传就不算外传**；在所有者明确指示之前，不向任何 GitHub 仓库推送仿真内容，其代码、场地、资产也不发布到 GitHub 或其他公开位置。本文档中涉及 rmsim 的任何需求、设计或验证步骤均受此边界约束。
+
 整理日期：2026-11-29。
 
 本文是 BBT 设计总纲，其余设计文档均从属于本文。决策业务采用本文第 2 节；B 的职责、Action 语义、人工接管和执行顺序沿用指定的 27BT-UC B 执行器设计（BBT 适配版见 [navigation-executor.md](navigation-executor.md)），本文明确列出的地图/点表/起伏需求是新增差异。操作手输入仍由 A 按 `own_team` 转成己方 `decision` 坐标，B 不增加操作手坐标声明或第二次红蓝变换。B 的地图变换按所选地图配置开关启用。
 
-相对于 UC 的 B 设计，本文加入用户明确提出的 BBT 要求：地图及点表可替换且每图巡逻名单显式配置、地图标定开关、无前哨地图开关、显式过洞和起伏开关、每张地图自有的洞与起伏数据，以及由地图输入决定的区域通行关系。UC B 设计中的其余职责、接口语义、导航流程、人工接管、行为树表达和等待规则照搬。没有在这些基线中定义的内容标为待定，不自行增加保护逻辑。
+相对于 UC 的 B 设计，本文加入用户明确提出的 BBT 要求：地图及点表可替换、地图标定开关、无前哨地图开关、显式过洞开关、每张点表自有的洞或起伏数据（两者只能有一种），以及由地图输入决定的区域通行关系。UC B 设计中的其余职责、接口语义、导航流程、人工接管、行为树表达和等待规则照搬。没有在这些基线中定义的内容标为待定，不自行增加保护逻辑。
 
 从 27BT-UC 改编的配套设计文档从属于本文，只展开本文引用的基线细节，与本文冲突时以本文为准：[communication-design.md](communication-design.md)（电控线协议与 A 裁判执行器）、[coordinate-pipeline.md](coordinate-pipeline.md)（坐标管线）、[navigation-executor.md](navigation-executor.md)（B 导航执行器）、[decision-executor-contract.md](decision-executor-contract.md)（D 调用 A/B/C 的边界）。
 
@@ -26,18 +28,42 @@ B 不做战术选择、采购、敌我识别、瞄准或速度控制。B 不发�
 
 ## 2. 决策逻辑
 
-默认决策频率为 20 Hz。比赛进行时更新回家锁存，独立检查自主买弹、回血和复活，再按回家、己方前哨夺回、对方前哨争夺、巡逻的顺序产生移动候选。比赛状态采用 `game_progress=4`。业务优先级由行为树的条件、动作和控制节点表达。
+默认决策频率为 20 Hz。比赛进行时更新回家锁存，独立检查自主买弹和回血，再按回家、己方前哨夺回、对方前哨争夺、巡逻的顺序产生移动候选。比赛状态采用 `game_progress=4`。业务优先级由行为树的条件、动作和控制节点表达。
+
+### 2.0 总览
+
+保底决策每秒 20 拍，比赛进行时每拍按顺序做三件事。先定这个总结构，细节在后面各节（2026-11-30 用户确认先定总决策）：
+
+**资源**（和去哪无关，细则见 2.2、2.5 节）
+
+- 回家锁存：血量低于 30%，或地图看弹量且弹量低于 50 发，锁存成立；血量回到 60% 以上且弹量回到 150 发以上，解除。
+- 远程换弹，只在地图开关打开时做：弹量少于 30、金币够 200、脱战，换 100 发。不远程买血。
+
+**去哪**（从上到下取第一个成立的，细则见 2.1–2.5 节）
+
+1. 回家锁存成立：只缺血就回 home 点；缺弹时，本车在中央高地（UC 的 mid）且有由我方完全控制的前哨增益点，就去那个增益点，否则也回 home 点。
+2. 己方前哨要夺回，去 retake 点。
+3. 对方前哨要争，去 outpost 点。
+4. 巡逻：按点表顺序循环，到点或满 15 秒换下一个；没有巡逻点就待在 home 点。
+
+第 2、3 条和第 1 条里的前哨增益点只在有前哨的地图生效，由地图开关决定（第 4 节）。基地和堡垒增益点现在只放进点表、只留开关，没有规则。
+
+**给自瞄的意图**（2.6 节；用户 2026-11-30 决定这部分暂不细化）
+
+**决策不管的**：路线、过洞、起伏、操作手接管归 B；云台找目标归 C（已暂停）；人工购买由操作手直接发给裁判系统。
+
+比赛没进行时待机：不选目标。
 
 ### 2.1 自主移动优先级
 
 | 优先级 | 条件 | 目标 |
 | --- | --- | --- |
 | 1 | 回家锁存成立 | 配置中的 home 点 |
-| 2 | 己方前哨需要夺回，且存在 retake 点 | 配置顺序中的第一个可用 retake 点 |
-| 3 | 对方前哨需要争夺，且存在 outpost 点 | 配置顺序中的第一个可用 outpost 点 |
-| 4 | 前述候选均未选中 | 配置的巡逻环；无可用巡逻点时退选 home 点 |
+| 2 | 己方前哨需要夺回（条件见 2.3） | retake 点（UC 过洞表为 30） |
+| 3 | 对方前哨需要争夺（条件见 2.3） | outpost 点（UC 过洞表为 114） |
+| 4 | 前述候选均未选中 | 巡逻点，按点表书写顺序循环；没有 patrol 点时退选 home 点 |
 
-回家锁存成立但没有可用 home 点时，不改选前哨或巡逻。巡逻没有可用点时选 home 是巡逻候选的退选，不建立回家补给锁存。点 ID 和点数属于地图配置，不是决策代码常量。
+每张点表都配置恰好一个 home 点，回家锁存成立时直接使用，D 不另判点是否“可用”。retake 任务用 `property` 为 retake 的点，outpost 任务用 `property` 为 outpost 的点，不写死点 ID。UC 过洞表各只有一个，分别是 30 和 114（2026-11-30 用户确认）；UC 不过洞表有它自己的巡逻、retake、outpost 点，都在 own_low，和过洞表不同。同一性质的点多于一个时取书写顺序中的第一个。D 不判断该点从当前区域能否到达，路由由 B 处理。点表没有 retake 点或 outpost 点（例如无前哨的地图）时跳过对应候选。没有 patrol 点时选 home 是巡逻候选的退选，不建立回家补给锁存。点 ID 和点数属于地图配置，不是决策代码常量。
 
 ### 2.2 回家补给锁存
 
@@ -46,43 +72,141 @@ B 不做战术选择、采购、敌我识别、瞄准或速度控制。B 不发�
 | 触发回家 | 血量比例低于 30%，或已知弹量少于 50 发 |
 | 解除回家 | 血量比例至少 60%，且参与监控的弹量至少 150 发 |
 | 弹量未知 | 不触发低弹回家，也不阻止血量恢复后的解除 |
-| 不监控弹量 | `ammo_home_min < 0` 时仅按血量锁存和解除 |
+| 不监控弹量 | 地图 `resources.monitor_ammo=false` 时仅按血量锁存和解除 |
 
 血量和受监控弹量需同时恢复才解除。购买使资源恢复时照常更新锁存，不要求先到 home 点。
+
+资源规则按地图 profile 的开关生效，同一套规则要同时适用于 UC 和 UL（2026-11-30 用户确认）。决策只读开关，不按地图名写分支：
+
+| 规则 | 开关（map profile） | UC | UL |
+| --- | --- | --- | --- |
+| 回家锁存看弹量 | `resources.monitor_ammo` | 开：已知弹量少于 50 发触发 | 关：哨兵允许发弹量固定 750 发，比赛中不能增加 |
+| 远程换弹 | `resources.remote_ammo` | 开，须脱战 | 关 |
+| 前哨任务、前哨增益点补给 | `enable_outpost` | 开 | 关：没有前哨 |
+
+前哨增益点补给不单列开关，并入 `enable_outpost`（2026-11-30 用户确认）。
+
+两项 `resources` 开关每张地图都必须显式写出，便于修改；UC 全开，UL 全关。开关关着的规则不检查、不发请求。神秘地图的两项开关未知（2026-11-30 用户确认），数据待定。
+
+地图 profile 另有两个增益点开关：`enable_base_gain`（基地增益点）和 `enable_fortress_gain`（堡垒增益点），UC 开、UL 关、神秘地图未知（2026-11-30 用户要求加上）。它们对应的决策规则还没定，见第 15 节第 15 项。
+
+不需要开关、只作为规则事实记录的部分：补给区回血 UC 为每秒上限血量的 10%（比赛 4 分钟后脱战时 25%），UL 为 25%，UC 的再乘后勤系数 λ；UC 哨兵激活己方补给区增益点还能领允许发弹量，每分钟攒 100 发、可以累积（RMUC 2027 规则手册 PDF 第 78 页）；增益点换弹 UC 可在补给区和己方完全控制时的己方前哨站增益点进行，UL 哨兵不能换弹。UC 依据 RMUC 2027 规则手册 V1.0.0（PDF 第 74、77、78、95、107 页）。UL 依据 RMUL 2027 规则手册 V1.0.0（回血、经济与补给各节；页码待对照手册原文核对）。
 
 ### 2.3 前哨任务
 
 只有前哨血量和控制状态均已知时，才判断该侧状态。控制码 0 表示己方完全控制、1 表示己方临时控制、2 表示己方未控制。
 
-- 己方前哨血量为 0，或阵地不由己方完全控制时，产生 retake 候选。
-- 对方前哨不由己方完全控制时，产生 outpost 候选；对方前哨血量为 0 不单独表示任务完成。
-- 己方 retake 优先于对方 outpost；未知状态不当作失守。
-- 地图 profile 的 `enable_outpost=false` 时跳过己方 retake 与对方 outpost 两类前哨任务。资源条件不要求回家时，移动目标按该 profile 的巡逻名单选择。
+需要处理的条件（2026-11-30 用户确认）：
 
-关闭前哨任务开关不关闭独立的回家补给规则；因此“无前哨地图只巡逻”指无回家资源任务时只按巡逻名单移动。
+- 己方前哨需要夺回：血量为 0，或控制码不是 0（临时控制、未控制）。血量为 0 而控制码仍为 0 时同样去；只有“血量大于 0 且控制码为 0”才算安好。这一点不采用 27BT-UC“血量为 0 不单独触发”的做法。
+- 对方前哨需要争夺：控制码不是 0（临时控制、未控制），与血量无关；血量为 0 不单独表示任务完成。
+- 己方 retake 优先于对方 outpost：两边都需要处理时先去 retake 点，己方前哨恢复安好后对方前哨仍需要争夺就去 outpost 点。
+- 未知状态不当作失守，不产生候选。
+
+比赛进行中、`enable_outpost=true` 时，全部情况与去向如下：
+
+| 己方前哨 | 对方前哨 | 去向 |
+| --- | --- | --- |
+| 安好（血量 > 0 且控制码 0），或未知 | 己方完全控制（控制码 0），或未知 | 巡逻（2.4 节） |
+| 安好，或未知 | 控制码 1 或 2，任意血量 | outpost 点（UC 过洞表为 114） |
+| 血量 0 且控制码 0 | 任意，含未知 | retake 点（UC 过洞表为 30） |
+| 控制码 1 或 2，任意血量 | 任意，含未知 | retake 点（UC 过洞表为 30） |
+
+回家锁存成立时，上表各行都先去 home 点，锁存解除后回到对应的一行。到达 retake 点或 outpost 点后停留，直到该候选不再成立或更高优先级候选被选中；换目标按 2.4 节防抖。
+
+`enable_outpost=false` 时（当前为 UL 和神秘地图）不判断上表，回家锁存不成立时直接巡逻。关闭前哨任务开关不关闭独立的回家补给规则；因此“无前哨地图只巡逻”指无回家资源任务时只按 2.4 节的巡逻规则移动。
+
+BBT 不设固定开局（2026-11-30 用户确认）：比赛开始即按 2.1 节选目标，不采用 27BT-UC 的固定开局流程。
+
+前哨任务期间给 C 的意图见 2.6 节：路上自由开火，到达 retake 点或 outpost 点后优先打击前哨。
+
+retake 点上同样优先打前哨的依据是规则（RMUC 2027 规则手册 V1.0.0，PDF 第 95、97 页）：己方前哨阵地被对方完全控制后，阵地上的前哨站已重建为对方所有（500 血），击毁它是把对方打回临时控制的方式。
 
 ### 2.4 巡逻和目标防抖
 
-巡逻点 ID 顺序由所选点表显式给出。六张表彼此独立；空巡逻名单表示该组合没有巡逻目标，随后沿用无巡逻点时的回 home 规则。
+巡逻点就是 `property` 为 patrol 的点；它们的巡逻顺序就是这些点在点表中的书写顺序（UC 过洞表为 28、40、70、101，UC 不过洞表为 301、302、303、304、305、306），不另配巡逻名单。六张表彼此独立；没有 patrol 点表示该组合没有巡逻目标，随后沿用无巡逻点时的回 home 规则。
 
-巡逻名单按配置顺序循环。首次进入巡逻或当前点不在候选中时，取最近的可用点；无位置时取名单中的第一个。当前巡逻点已到达，或目标生效时间达到 15 秒时，选择下一个点；到达状态锁存，不因短暂离开清除。
+巡逻按上述书写顺序循环。首次进入巡逻或当前点不在巡逻点之中时，取离本车最近的巡逻点；无位置时取顺序中的第一个。当前巡逻点已到达，或目标生效时间达到 15 秒时，选择下一个点；到达状态锁存，不因短暂离开清除。
 
 普通自主目标首次建立时立即生效。后续目标需连续 3 帧一致，且当前目标已生效至少 2 秒或已到达，才替换当前目标。回家目标使用同一防抖；相同目标不重置生效时间。这里的帧数和时长是决策换点规则。
 
-### 2.5 自主购买与复活
+### 2.5 补血补弹
 
-购买检查独立于移动目标选择，移动过程中仍可检查并提交购买请求。
+补血补弹方案（2026-11-30 用户确认）。什么时候算缺、什么时候补完见 2.2 节的回家锁存：血量低于 30% 算缺血，弹量低于 50 发算缺弹（地图看弹量时），血量回到 60% 以上且弹量回到 150 发以上才算补完。购买检查独立于移动目标选择，移动过程中仍可检查并提交购买请求；人工购买直接作用于裁判系统，不由 BBT 重复发单。
 
-| 类别 | 默认条件 | 请求 |
+复活由电控发送，和决策无关；决策不处理复活，也不需要知道电控用哪种复活方式（2026-11-30 用户确认）。
+
+去哪（按顺序取第一条成立的；2026-11-30 用户确认）：
+
+1. 只缺血：回 home 点。home 点就是补给区增益点，回家同时能回血和领弹。
+2. 缺弹，本车在中央高地（UC 的 mid），并且有由我方完全控制的前哨阵地（控制码 0，不论阵地在哪一侧）：去它的前哨增益点。
+3. 其余情况：回 home 点。
+
+“在中央高地”按本车所在区域判断：本车和那个可用的前哨增益点在同一区域（UC 下都在 mid），不另画多边形。无前哨的地图没有第 2 条。
+
+这样选的依据：home 两样都给，弹免费（每分钟攒 100 发），回血也最快；前哨增益点回血只有一半，换弹要花钱，好处只是离中央高地近。所以只缺血时不去，缺弹又正好在中央高地才去。
+
+“我方完全控制”看的是阵地控制权，不是位置：规则里一方完全控制一处前哨阵地后，就能激活该阵地对应的前哨站增益点（RMUC 2027 规则手册 V1.0.0，PDF 第 95、107 页）。所以己方一侧的增益点（UC 过洞表 201）在己方前哨阵地控制码为 0 时可用；对方一侧的增益点（203）在对方前哨阵地控制码为 0、也就是被己方完全控制时可用。
+
+缺弹时和前哨占领的关系：
+
+| 己方前哨阵地 | 对方前哨阵地 | 能去的前哨增益点 |
 | --- | --- | --- |
-| 买弹 | 已知弹量少于 30 发，金币至少 200 | 100 发 |
-| 回血 | 存活、血量比例低于 40%、金币至少 300、裁判判定脱战 | 一次远程回血 |
-| 免费复活 | HP 为 0 且裁判给出免费复活资格 | 免费复活 |
-| 付费复活 | HP 为 0、无免费资格、裁判允许且余额达到裁判报价 | 付费复活 |
+| 我方完全控制 | 任意 | 201 |
+| 不是我方完全控制 | 我方完全控制 | 203 |
+| 不是我方完全控制 | 不是我方完全控制 | 没有，回 home 点 |
 
-免费复活优先且不要求余额。付费复活不附加 200 金币门槛。默认各类策略尝试间隔为 10 秒。`auto_buy.enable=false` 关闭三类自主购买，`revive_enable=false` 单独关闭自主复活；买弹阈值为负或回血比例不大于 0 时关闭对应策略。人工购买直接作用于裁判系统，不由 BBT 重复发单。
+两个都能去时取点表顺序靠前的 201（2026-11-30 用户确认）。
 
-上述复活触发条件属于 D 逻辑，但当前列出的 A `RefereeIntent.operation` 没有 REVIVE 操作。因此免费/付费复活的请求如何通过 A 或裁判桥发送尚无通信合同，不应映射成 REMOTE_HP 或其他现有操作。
+到了以后：
+
+- home 点：站上就自动回血、自动领攒下的弹。领完还不到 150 发，就做增益点换弹补足到 150 发。
+- 前哨增益点：做增益点换弹补足到 150 发，同时自动回血；缺血的话等回到 60% 再走。
+- 增益点换弹用 A 的 `LOCAL_AMMO`，10 金币 10 发，不要求脱战，一次请求补足到 150 发（向上取整到 10 的倍数）。
+
+规则里的回血途径（RMUC 2027 规则手册 V1.0.0，PDF 第 74、77、95、107 页）。下表的速率和比例都再乘后勤系数 λ = 1 − 己方基地已损失血量 / 20000，最低 0.5：
+
+| 途径 | 条件 | 效果 |
+| --- | --- | --- |
+| 己方补给区增益点 | 位于补给区即算激活 | 每秒回上限血量的 10%；比赛 4 分钟后且脱战时 25%，不脱战立即退回 10% |
+| 由我方完全控制的阵地的前哨站增益点 | 站上激活 | 补给区当时回血速率的一半 |
+| 远程兑换血量 | 脱战；价格 50 + 已进行分钟数 × 20 金币 | 6 秒后回上限血量的 60%；6 秒内战亡则无效、不退款 |
+
+复活不在本表里：复活由电控处理，和决策无关。
+
+脱战指连续 6 秒没发射弹丸且没被扣血。决策不发远程回血请求：买血太贵（2026-11-30 用户决定）。
+
+路上才远程买（只在地图 `resources.remote_ammo` 打开时，本车不在补给点上才买；2026-11-30 用户确认）：已知弹量少于 30 发、裁判判定脱战、金币至少 200，远程换 100 发（150 金币，成功后 6 秒生效），默认尝试间隔 10 秒。到了补给点就不再远程买，只用增益点换弹，因为更便宜。远程买完如果不再缺血缺弹，就不用再去补给点，直接归队，这由锁存的解除规则自然得到。
+
+基地增益点和己方堡垒增益点不列进去处，只留开关：基地增益点换弹要花钱又不回血，比不上 home；己方堡垒只在己方前哨阵地不被己方控制时生效，给储备弹量和防御，但储备弹量是站在堡垒上期间用的，它是据点不是补给站。
+
+规则依据（RMUC 2027 规则手册 V1.0.0）：哨兵激活己方补给区增益点可领允许发弹量，每分钟攒 100 发、可累积（PDF 第 78 页）；增益点换弹不要求脱战，17 mm 为 10 金币 10 发，哨兵可在激活增益点时经裁判串口自行兑换（第 77、78 页）；前哨站增益点只有己方完全控制前哨阵地时才能用，回血速率是补给区的一半（第 95、107、74 页）；飞镖命中前哨站后其增益点失效 30 秒（第 112 页）；远程兑换 150 金币 100 发，要求脱战，成功后 6 秒生效（第 77、78 页）；己方堡垒增益点在己方前哨阵地不被己方控制时生效（第 108 页）。
+
+### 2.6 给自瞄的意图
+
+D 给 C 的意图是 `(target_type, target_id, fire, free_fire)`。`target_type`：0 无指定，1 机器人，2 前哨建筑，3 基地。前哨的 `target_id` 按位置取，不按归属：0 是己方阵地上的前哨站，1 是对方阵地上的前哨站（2026-11-30 用户确认）。保底决策只用下表几种：
+
+| 情况 | 给 C 的意图 |
+| --- | --- |
+| 巡逻、回家（路上和到点） | 自由开火：`(0, 0, true, true)` |
+| 去 retake 点、outpost 点的路上 | 自由开火：`(0, 0, true, true)` |
+| B 报告 retake 点到达之后 | 优先打击己方阵地上的前哨站：`(2, 0, true, false)` |
+| B 报告 outpost 点到达之后 | 优先打击对方阵地上的前哨站：`(2, 1, true, false)` |
+| 优先打前哨期间，从到点起受到的伤害比到点时多 120 | 改为自由开火，让自瞄自己打来犯的敌人（2026-11-30 用户确认） |
+| 过洞期间（phase 2） | 抑制开火（第 9 节） |
+| 比赛没进行 | 不开火：`(0, 0, false, false)`。比赛中裁判链路失效（`referee_alive=false` 且 `game_progress=4`）时改为 `(0, 0, true, true)`，把目标选择和开火交给自瞄；未收到裁判数据时不开火。待机规则沿用 27BT-UC（2026-11-30 用户确认） |
+
+“到达”以 B 的 Action 结果为准（最终点到达为 SUCCEEDED）。优先打击前哨的意图保持到目标更换或该任务结束，之后按当前目标重新给出意图。决策不看那座前哨站的血量，到了点照发；前哨站不在时自瞄打什么由自瞄决定。
+
+“一次受到击打”的算法（2026-11-30 用户确认）：到达 retake 点或 outpost 点那一刻，记下裁判的 `injury_total_damage`（哨兵本次存活期间受到的累计总伤害）；之后这个数比记下的值多 120，就改成自由开火；离开这个点或换目标就清零，下次到点重新记。只算在这个点上挨的打，回血不影响；超过后不切回，直到离开。
+
+掉血后找不到目标时让云台找目标（2026-11-30 用户要求。同日用户决定暂停：等看过自瞄源码后再讨论，在此之前 C 和桥都不改，这里只保留需求）：
+
+- 新增一个话题，由自瞄回报当前是否有打击目标；只报有无，不含目标身份。
+- 触发条件：本车血量比满血量掉了超过「待定比例」，且未处于脱战状态（裁判 `out_of_combat=0`），且自瞄回报没有打击目标。
+- 动作：由 C 经桥给电控发一个角度，电控让云台转这个角度。电控不回反馈，只看自瞄的回报。
+- 条件仍满足而自瞄仍没有目标时再发，直到自瞄回报有打击目标。
+- 比例、每次转多少度、隔多久再发、话题名和消息、电控线协议都待确认，见第 15 节第 12 项。
 
 ## 3. D 与执行器的交接
 
@@ -105,7 +229,7 @@ A 接收桥提供的 `/referee/summary`，向 D 和 B 发布 `/referee/state`。
 | `heavy_x/y`、`standard_3_x/y`、`standard_4_x/y` | 己方重装、3 号和 4 号步兵位置 | 宽裁判状态可以带这些坐标；保底 D 不读取或依赖它们 |
 | `enemy_x/y[4]` | 敌方 1、3、4、7 号机器人位置 | 宽裁判状态可以带这些坐标；保底 D 不读取或依赖它们 |
 | `has_operator_target`、`operator_target_x/y` | 操作手目标是否存在及己方 decision 坐标 | B 用于人工导航；D 不把坐标当作自主点 ID |
-| 比赛阶段、己方资源、前哨状态、购买/复活资格、脱战状态 | 决策所需裁判业务状态 | D 使用对应业务字段；B 只读比赛和人工任务生命周期所需字段 |
+| 比赛阶段、己方资源、前哨状态、购买资格、脱战状态 | 决策所需裁判业务状态 | D 使用对应业务字段；B 只读比赛和人工任务生命周期所需字段 |
 
 操作手坐标存在性由 A 在红蓝变换前按既有 `(0,0)` 协议判定；变换后的坐标即使为 `(0,0)` 也可有效。`own_team` 是 A/决策部署参数，不选择地图或点表。D 还订阅 B 发布的 `/sentry_pose`，它是本车位姿，不是 A 转发的队友位置，可用于巡逻候选的近点选择。除操作手目标外，保底 D 不需要 A 转发的队友或敌方坐标。
 
@@ -119,7 +243,9 @@ A 将裁判业务状态发布到 `/referee/state`。比赛阶段为 4 且已收�
 
 D 的长期 AimClient 对 `(target_type, target_id, fire, free_fire)` 去重；内容变化时由 D 的客户端分配新的 `request_id`，并发布完整 `AimCommand` 到 `/aim_executor/intent`。C 不分配或改写 ID，只缓存并通过 `/aim_executor/command` 转发当前消息。C 以 20 ms 周期重发相同命令和 ID；收到外部自瞄对同一 ID 的 `/aim_executor/receipt` 后停止重发，并向 D 发布一次相同 ID 的 `/aim_executor/result`。没有匹配回执时持续重发；回执只表示收到命令，不表示命中、完成瞄准或射击。目标检测、选择执行和射击由外部自瞄负责。
 
-BBT 当前规则只明确 A 的采购/姿态触发条件，没有定义 D 如何为 C 选择 `target_type/target_id`、何时开火或使用自由选敌；这些字段及话题合同已列出，决策生成规则仍是待确认项，不能从保底导航或敌方位置字段推断。
+D 给 C 的意图规则见 2.6 节：巡逻、回家和去前哨点的路上自由开火，到达 retake 点或 outpost 点后优先打击前哨，比赛没进行时不开火。前哨以外的 `target_type/target_id` 用法未定义（第 15 节第 8 项），不能从保底导航或敌方位置字段推断。
+
+C 有一项暂缓的新职责（2026-11-30 用户要求，同日决定暂停，等看过自瞄源码后再定）：订阅自瞄回报“当前是否有打击目标”的话题；本车掉血超过待定比例、未处于脱战状态而自瞄没有目标时，经桥给电控发角度让云台转过去找，直到自瞄回报有目标（2.6 节）。为此 C 需要读取 `/referee/state` 中的己方当前血量、上限血量和 `out_of_combat`。细节和电控线协议待定，见第 15 节第 12 项。
 
 ## 4. 可替换地图配置
 
@@ -135,30 +261,30 @@ maps:
     calibration:
       enable_red_blue_calibration: true
       enable_official_to_map_calibration: true
-      tunnel_center_samples:
-        - tunnel_id: <tunnel_id_1>
-          official_map_center_xy: [x, y]
-          field_map_center_xy: [x, y]
-        - tunnel_id: <tunnel_id_2>
-          official_map_center_xy: [x, y]
-          field_map_center_xy: [x, y]
-        # 共 2 到 6 条；同一 tunnel_id 绑定官方图/实地 map 的同一洞中心
-    enable_outpost: true
-    enable_rough_terrain: <true|false>
+      transform: {scale: 1.0, rotation_deg: 0.0, translation: [0.0, 0.0]}   # 解出的官方图→map 相似变换；没做实地标定时就是不变换
+      tunnel_center_samples: []   # 可选，只是离线标定工具的输入；格式见下
+      # tunnel_center_samples 的一条记录：
+      #   - tunnel: <洞名>                      # 过洞表里的洞名
+      #     official_center_xy: [x, y]          # 官方图里的洞中心
+      #     field_map_center_xy: [x, y]         # 实地 map 里的同一个洞中心
+    resources:                   # 资源开关：决策只读开关，不按地图名分支；两项每张地图都必须显式写出
+      monitor_ammo: true         # 回家锁存看不看弹量
+      remote_ammo: true          # 远程换弹
+    enable_outpost: true         # 有前哨；前哨任务和前哨增益点补给都由它开关
+    enable_base_gain: true       # 有基地增益点
+    enable_fortress_gain: true   # 有堡垒增益点
     regions: <由用户确定的 UC region 多边形>
     point_tables:
       enable_tunnel_true:
         points: <UC 过洞完整点表>
-        tunnels: <每洞含 id、center_point_id、alignment_point_ids>
-        rough_crossings: <起伏侧点引用>
-        direct_region_pairs: <本表可直接导航的 region 对>
-        selectors: <本表 home、patrol、retake、outpost 点 ID>
+        tunnels: <每洞含 id、corners、center 和两个带 region 的对正点>
+        rough_crossings: []                     # 过洞表没有起伏：洞和起伏只能有一种
+        direct_region_pairs: []                 # UC 过洞表没有直接跨区关系，跨区必须走洞
       enable_tunnel_false:
         points: <UC 不过洞完整点表>
         tunnels: []
-        rough_crossings: <本表起伏侧点引用>
+        rough_crossings: <每条通道的记录格式同洞：名字、四角、中心、两个带 region 的对正点>
         direct_region_pairs: <本表可直接导航的 region 对>
-        selectors: <本表 home、patrol、retake、outpost 点 ID>
   UL:
     images:
       official: <UL official map image>
@@ -167,31 +293,26 @@ maps:
     calibration:
       enable_red_blue_calibration: true
       enable_official_to_map_calibration: true
-      tunnel_center_samples: <2 到 6 条 tunnel_id + 官方图中心坐标 + 实地 map 中心坐标>
+      transform: {scale: 1.0, rotation_deg: 0.0, translation: [0.0, 0.0]}
+      tunnel_center_samples: []   # 可选，格式同 UC
+    resources:
+      monitor_ammo: false        # UL 哨兵弹量固定 750 发，不能补；以下两项显式写出，可改
+      remote_ammo: false
     enable_outpost: false
-    enable_rough_terrain: <true|false>
+    enable_base_gain: false      # UL 没有基地增益点和堡垒增益点；显式写出，可改
+    enable_fortress_gain: false
     regions: <由用户确定的 UL region 多边形>
     point_tables:
       enable_tunnel_true:
         points: <UL 过洞完整点表>
-        tunnels: <每洞含 id、center_point_id、alignment_point_ids>
-        rough_crossings: <起伏侧点引用>
+        tunnels: <每洞含 id、corners、center 和两个带 region 的对正点>
+        rough_crossings: []                     # 过洞表没有起伏：洞和起伏只能有一种
         direct_region_pairs: <本表可直接导航的 region 对>
-        selectors:
-          home: <一个 home 点 ID>
-          patrol: [<巡逻点 ID，按巡逻顺序>]
-          retake: []
-          outpost: []
       enable_tunnel_false:
         points: <UL 不过洞完整点表>
         tunnels: []
-        rough_crossings: <本表起伏侧点引用>
+        rough_crossings: <每条通道的记录格式同洞：名字、四角、中心、两个带 region 的对正点>
         direct_region_pairs: <本表可直接导航的 region 对>
-        selectors:
-          home: <一个 home 点 ID>
-          patrol: [<巡逻点 ID，按巡逻顺序>]
-          retake: []
-          outpost: []
   unofficial_mystery:
     images:
       official: null
@@ -200,39 +321,31 @@ maps:
     calibration:
       enable_red_blue_calibration: false
       enable_official_to_map_calibration: false
+    resources: <两项开关未知，待定>
     enable_outpost: false
-    enable_rough_terrain: <true|false>
+    enable_base_gain: <未知，待定>
+    enable_fortress_gain: <未知，待定>
     regions: <由用户在神秘地图上确定的 region 多边形>
     point_tables:
       enable_tunnel_true:
         points: <神秘地图过洞完整点表>
-        tunnels: <每洞含 id、center_point_id、alignment_point_ids>
-        rough_crossings: <起伏侧点引用>
+        tunnels: <每洞含 id、corners、center 和两个带 region 的对正点>
+        rough_crossings: []                     # 过洞表没有起伏：洞和起伏只能有一种
         direct_region_pairs: <本表可直接导航的 region 对>
-        selectors:
-          home: <一个 home 点 ID>
-          patrol: [<巡逻点 ID，按巡逻顺序>]
-          retake: []
-          outpost: []
       enable_tunnel_false:
         points: <神秘地图不过洞完整点表>
         tunnels: []
-        rough_crossings: <本表起伏侧点引用>
+        rough_crossings: <每条通道的记录格式同洞：名字、四角、中心、两个带 region 的对正点>
         direct_region_pairs: <本表可直接导航的 region 对>
-        selectors:
-          home: <一个 home 点 ID>
-          patrol: [<巡逻点 ID，按巡逻顺序>]
-          retake: []
-          outpost: []
 ```
 
-`tunnel_center_samples` 是地图级标定输入，与六张点表独立。一条记录不可拆开：同一个 `tunnel_id` 同时关联官方图与实地 field map 上同一个洞中心。UC 与 UL 各提供 2 到 6 条记录；这同一批记录拟作为红蓝标定与官方图到 map 标定的共同输入，如何用它们计算各变换尚待确认。标定不读取点表洞中心坐标，点表选择也不读取标定结果。神秘地图关闭两种标定。
+`tunnel_center_samples` 是地图级的可选输入，与六张点表独立，只是离线标定工具的输入。一条记录不可拆开：同一个洞名同时关联官方图与实地 field map 上同一个洞中心。标定在离线工具里做：用它解出官方图坐标系到 Nav2 `map` 系的相似变换（缩放、旋转、平移），写进地图 profile 的 `transform`；B 直接加载这个变换，运行时不拟合，红蓝两局共用同一份。没做实地标定时 `transform` 就是不变换（仿真用这个）。验收阈值沿用 27BT-UC 标定工具的默认值：点残差 0.05 米，留一残差 0.10 米，超限就不生成变换（2026-12-01 用户确认）。`enable_red_blue_calibration` 与样本无关，只控制 A 是否对操作手坐标做红蓝转换。标定不读取点表洞中心坐标，点表选择也不读取标定结果。神秘地图关闭两种标定。
 
 ### 4.1 需要人工提供的地图与构型输入
 
-运行时显式传入 `map_type` 与 `enable_tunnel`，两者均无默认值。`map_type` 取 `UC`、`UL`、`unofficial_mystery`；`enable_tunnel=true` 选择该地图的过洞表，`false` 选择不过洞表。两项共同选择六张表之一。`own_team: red|blue` 是 A/决策使用的阵营参数，不选择地图或点表。两个标定开关属于地图 profile，不是额外运行时选择参数；本方案固定 UC/UL 为开启、神秘地图为关闭。每个 profile 的 `enable_outpost` 和 `enable_rough_terrain` 也属于地图配置。
+运行时显式传入 `map_type` 与 `enable_tunnel`，两者均无默认值。`map_type` 取 `UC`、`UL`、`unofficial_mystery`；`enable_tunnel=true` 选择该地图的过洞表，`false` 选择不过洞表。两项共同选择六张表之一。`own_team: red|blue` 是 A/决策使用的阵营参数，不选择地图或点表。两个标定开关属于地图 profile，不是额外运行时选择参数；本方案固定 UC/UL 为开启、神秘地图为关闭。每个 profile 的 `resources` 两项、`enable_outpost`、`enable_base_gain`、`enable_fortress_gain` 也属于地图配置。没有单独的起伏开关：洞和起伏由点表自己写，表里写了什么就走什么。
 
-`map_type` 与 `enable_tunnel` 必须以相同值提供给 D 和 B：D 从所选表读取 home、patrol、retake、outpost 选择器；B 从同一表读取点坐标、region 标签、洞/起伏记录和直接跨区关系。`own_team` 单独提供给 A/决策，不进入 `maps.yaml`。这两个地图选择值在一场运行中固定；地图切换通过下一次启动时显式选择完成，在线热切换的过程未定义。
+`map_type` 与 `enable_tunnel` 必须以相同值提供给 D 和 B：D 从所选表读取各点的 `property`；B 从同一表读取点坐标、region 标签、洞/起伏记录和直接跨区关系。`own_team` 单独提供给 A/决策，不进入 `maps.yaml`。这两个地图选择值在一场运行中固定。地图只在启动时选择，换地图就重启整套运行，包括 Nav2 的地图；不做运行中切换（2026-11-30 用户确认）。
 
 地图参考图应为覆盖完整场地的俯视图或场地图/CAD，能辨认区域边界、洞、起伏通道和战略点。图上标明坐标原点与 x/y 正方向；有透视的现场照片应另配俯视图或校正图。图像供人工确认几何和标点，不代替数值坐标：点坐标、多边形顶点和标定数据仍须以米填写。若只能给像素坐标，另提供图上已知长度以换算为米。
 
@@ -242,42 +355,92 @@ maps:
 | --- | --- | --- |
 | 地图类型 | `map_type: UC|UL|unofficial_mystery` | 运行参数 |
 | 是否过洞 | `enable_tunnel: true|false` | 运行参数 |
+| 资源开关 | `resources` 两项：`monitor_ammo`、`remote_ammo`；每张地图显式写出，可改 | map profile |
+| 增益点开关 | `enable_outpost`（前哨）、`enable_base_gain`（基地增益点）、`enable_fortress_gain`（堡垒增益点）：UC 开，UL 关，神秘地图未知 | map profile |
 | 阵营 | `own_team: red|blue`；A 按此值转换操作手场地坐标 | 部署选择 |
 | 地图参考图 | 完整场地俯视图；在图上标出坐标原点和 x/y 正方向 | map profile |
 | 坐标框架 | x/y 单位为米、原点在图上的位置、x/y 正方向 | map profile |
-| 区域 | 每个 region 的名称和一个或多个多边形；重叠时用较高 `priority` 覆盖较低者 | map profile |
-| 点表 | 六张完整且独立的表；每个点填写 `id`、`property`、`xy`，区域点/通道侧点填写 `region`，洞中心不填 `region` | `map_type` + `enable_tunnel` |
-| 战略点用途 | 每张点表各自填写 home、巡逻及适用的 retake/outpost ID 和巡逻顺序 | 所选点表 |
-| 红蓝标定 | `enable_red_blue_calibration`；UC/UL 开启，神秘非官方地图关闭 | map profile |
+| 区域 | 每个 region 的名称和一个或多个多边形；不同 region 的多边形不得重叠 | map profile |
+| 点表 | 六张完整且独立的表；每个点填写 `id`、`property`、`xy` 和 `region` | `map_type` + `enable_tunnel` |
+| 战略点用途 | 每个点的 `property`：home、patrol、retake、outpost 或六种增益点用途名，由用户逐点填写 | 所选点表 |
+| 操作手坐标红蓝转换 | `enable_red_blue_calibration`：只控制 A 是否按 `own_team` 转换操作手坐标，与 map 标定无关；UC/UL 开启，神秘非官方地图关闭 | map profile |
 | 官方图到 map 标定 | `enable_official_to_map_calibration`；UC/UL 开启，神秘非官方地图关闭 | map profile |
-| 标定样本 | UC/UL 各提供 2 到 6 条记录；每条是同一洞的 `tunnel_id`、官方图中心坐标和实地 map 中心坐标 | map profile，独立于点表 |
-| 洞与起伏点 | 各自点表按该哨兵构型填写需要的通道点；洞中心不填 region，两侧点人工填写 region | 点表 |
-| 起伏开关 | `enable_rough_terrain`；关闭时该地图所选点表中的起伏边不参与路由 | map profile |
+| 标定样本 | 可选。填了就是 2 到 6 条，每条是同一洞的洞名、官方图中心坐标和实地 map 中心坐标；只是离线标定工具的输入 | map profile，独立于点表 |
+| 坐标变换 | 解出的官方图到 map 的相似变换：缩放、旋转角、平移。UC/UL 必须有；没做实地标定时填不变换 | map profile |
+| 洞与起伏点 | 各自点表按该哨兵构型填写需要的通道；洞的中心与两侧对正点写在洞记录里，起伏通道的两个侧点写在起伏记录里，它们的 region 都由人工填写 | 点表 |
 | 直接跨区 | 每张点表中不触发洞/起伏流程而直接普通导航的 region 对；适用时将同侧 low↔high 明确列入 | 所选点表 |
 
-配置规则不替用户决定某个点属于哪个 region、哪个点是 home、巡逻点有哪些、哪些洞/起伏存在或哪些区域可直接导航；这些全部来自上表的人工输入。UC/UL profile 固定启用两类标定，神秘地图固定关闭两类标定；UC 启用前哨，UL 与神秘地图关闭前哨。
+配置规则不替用户决定某个点属于哪个 region、哪个点是 home、巡逻点有哪些、哪些洞/起伏存在或哪些区域可直接导航；这些全部来自上表的人工输入。UC/UL profile 固定启用两类标定，神秘地图固定关闭两类标定；UC 启用前哨，UL 与神秘地图关闭前哨。UC 的两项资源开关全开，UL 全关；神秘地图的资源开关未知。基地增益点和堡垒增益点两个开关（2026-11-30 用户要求加上）UC 打开、UL 关闭，神秘地图未知。
 
-`priority` 是区域多边形重叠时的覆盖优先级，不是点表顺序或导航路线顺序。只有位置同时落在多个 region 多边形内时才使用它；priority 数字较高的 region 获胜。发生重叠的 region 必须有不同 priority。多边形不重叠时 priority 不影响分类。例如，大区域可设为 priority 1，覆盖在其上的小区域可设为 priority 2。
+区域不设 priority。同一 region 可以有多个多边形；不同 region 的多边形不得重叠，一个位置落在哪个 region 的多边形里就属于哪个 region。
 
-地图图像和各类数值坐标都需要明确以米为单位的原点与轴向。地图总宽、高不是必填输入；只有在用户提供像素坐标而不是米制坐标时，才需额外给出图像比例或已知长度。UC/UL 点表坐标的源坐标框架和变换次序仍需确认，见第 15 节。
+地图图像和各类数值坐标都需要明确以米为单位的原点与轴向。地图总宽、高不是必填输入；只有在用户提供像素坐标而不是米制坐标时，才需额外给出图像比例或已知长度。UC/UL 点表坐标与 region 多边形使用官方图坐标系（UC 即红方基准 28×15 m 场地坐标）；红蓝两局共用同一份 map 变换，它由离线标定工具解出、写在 profile 里。
 
 统一地图数据包包含：
 
 - 五张图像：UC 官方图、UC 实地 map、UL 官方图、UL 实地 map、神秘非官方地图图像。神秘地图图像标出点表中的点 ID/性质；该图区域多边形由你确定并填写。
 - UC、UL 与神秘非官方地图各自的坐标框架、区域名称和多边形；直接跨区关系属于各自的六张点表。
+- UC 的区域划分以 27BT-UC 的区域图 `rmuc2027-region-map` 及其分区文件 `rmuc2027-region-partition.yaml` 为准（2026-11-30 用户确认的修订版：左下缺口竖线以西整块属 own_low，远端洞靠高地的一半属高地侧，角上的高地块属高地侧，中央两个小岛和两条细缝属 mid）。BBT 的 `maps.yaml` 里 UC 的区域多边形与它逐点一致；换区域先改那张图，再同步到这里。
+- UC 过洞表的点表（2026-11-30 用户确认）：原有 7 个点，home 100；patrol 28、40、70、101（按此顺序巡逻）；retake 30；outpost 114。坐标与 27BT-UC 点表一致，其余 32 个点不进入 BBT。另加 6 个增益点（见下一条）。
+- UC 过洞表和不过洞表是两张独立的表：除 home 点外，其余点都不同（2026-11-30 用户确认）。UC 过洞表没有直接跨区关系，跨区必须走洞（2026-11-30 用户确认）。
+- UC 不过洞表的点表（2026-12-01 用户确认）：从过洞表去掉 mid 的点，留下 100、205、207、210、212，再加用户从 own_low 候选点里挑的 8 个点。ID 301 起是暂定的，可改。
+
+  | 用途 | 点（ID，坐标），patrol 按巡逻顺序 |
+  | --- | --- |
+  | home | 100（2.61、1.52） |
+  | patrol | 301（9.51、10.81）、302（8.56、9.72）、303（6.27、9.06）、304（8.48、8.32）、305（9.17、4.73）、306（7.23、4.30） |
+  | retake | 307（8.68、4.16） |
+  | outpost | 308（10.12、11.76） |
+  | 增益点 | 205 己方堡垒（6.571、7.5）、210 己方基地（3.95、8.0）；207、212 在对方低区，按用户要求保留，但不过洞到不了 |
+
+  以上除 207、212 外都在 own_low。前哨增益点在 mid，这张表里没有。`tunnels: []`；`direct_region_pairs` 待用户提供。
+
+- UC 不过洞表的起伏通道（2026-12-01 用户确认）。官方场地有两条起伏路段，在各自的公路靠围栏一侧（RMUC 2027 规则手册 V1.0.0，PDF 第 58、59 页；形状取自 27BT-UC 仿真场地配置）：己方 x 5.21–7.61、y 0–2.09，骑在 own_low 和 mid 的分界线上；对方是它的中心对称。每条通道的两个对正点与起伏路段的中心对称，各离起伏 1 米，都在公路平台上：
+
+  | 通道 | 连接 | 一侧 | 另一侧 |
+  | --- | --- | --- | --- |
+  | A | own_low ↔ mid | (4.21、1.05) own_low | (8.61、1.05) mid |
+  | B | mid ↔ enemy_low | (19.39、13.95) mid | (23.79、13.95) enemy_low |
+
+  通道 ID 的写法见下一条。`direct_region_pairs`：own_low ↔ own_high、enemy_low ↔ enemy_high（2026-12-01 用户确认）。两条通道的记录：
+
+  ```yaml
+  rough_crossings:
+    - id: own_road_bumps
+      corners: [[5.21, 2.09], [7.61, 2.09], [7.61, 0.0], [5.21, 0.0]]
+      center: [6.41, 1.045]
+      align:
+        - {p: [4.21, 1.05], region: own_low}   # A01
+        - {p: [8.61, 1.05], region: mid}       # A02
+    - id: enemy_road_bumps
+      corners: [[22.79, 12.91], [20.39, 12.91], [20.39, 15.0], [22.79, 15.0]]
+      center: [21.59, 13.955]
+      align:
+        - {p: [19.39, 13.95], region: mid}     # A03
+        - {p: [23.79, 13.95], region: enemy_low}  # A04
+  ```
+- 洞和起伏通道的 ID（2026-12-01 用户确认）：都用名字，洞怎么来起伏就怎么来。两个工作区现有的 6 条洞本来就只用名字区分（own_road_tunnel、own_near_tunnel、own_far_tunnel、enemy_road_tunnel、enemy_near_tunnel、enemy_far_tunnel），本文记录里的 `id` 就填这个名字；对正点编号写在对正点的注释里，27BT-UC 的过洞表用的是 A01–A12。起伏通道在不过洞表里，对正点从 A01 重新编。
 - UC/UL 地图级标定开关和 tunnel center 样本。神秘非官方地图两种标定均关闭。
 - 六张完整点表：UC 过洞、UC 不过洞、UL 过洞、UL 不过洞、神秘地图过洞、神秘地图不过洞。每张表包含其全部点和通道数据，不从其他表继承点。
-- 每个点具有 `id`、`property`、`xy`；`id` 是 D→B Action 所用的整数点 ID，在单张表内唯一；六张互斥表之间可复用编号。普通区域点与洞/起伏两侧点另有用户填写的 `region`。洞中心是纯几何点，只需 ID、property 与坐标，不填 region。
-- 每张点表自身包含 home、巡逻及适用的 retake/outpost ID 列表、巡逻顺序、洞和起伏定义及直接跨区关系列表。洞定义把 tunnel ID、中心点 ID、两侧对正点 ID 放在同一记录中；起伏定义引用本表的两侧点 ID。
+- 每个点具有 `id`、`property`、`xy` 和用户填写的 `region`；`id` 是 D→B Action 所用的整数点 ID，在单张表内唯一；六张互斥表之间可复用编号。洞中心和洞的两侧对正点不是点表里的点，它们连同坐标写在洞记录里。
+- 点是什么由它自己的 `property` 决定，取值为 home、patrol、retake、outpost 或六种增益点用途名（见下一条）；每张点表恰好一个 home 点，不另设按用途列出点 ID 的清单。每张点表自身包含这些点、洞和起伏定义及直接跨区关系列表。洞记录把洞名、折叠区四角、洞中心坐标和两侧对正点（各带坐标与所服务的 region）放在同一记录中，不引用点表 ID；起伏记录格式同洞记录，同样不引用点表 ID。
+- 增益点（2026-11-30 用户确认 6 个都加）：写法和两个工作区一样，一个点只有一个用途名，不用子字段；用途名里带上是哪个增益点、在哪一侧。own、enemy 只指位置，能不能用看那处阵地是不是由我方完全控制（2.5 节）。UC 过洞表加入 27BT-UC 的 6 个增益点，坐标与 27BT-UC 点表一致：
+
+  | 增益点 | 己方 | 对方 |
+  | --- | --- | --- |
+  | 前哨 | 201，`own_outpost_gain`（11.15、4.43，mid） | 203，`enemy_outpost_gain`（16.85、10.57，mid） |
+  | 堡垒 | 205，`own_fortress_gain`（6.571、7.5，own_low） | 207，`enemy_fortress_gain`（21.429、7.5，enemy_low） |
+  | 基地 | 210，`own_base_gain`（3.95、8.0，own_low） | 212，`enemy_base_gain`（24.05、7.0，enemy_low） |
+
+  现在只有己方前哨增益点有规则（缺弹时去补给，2.5 节）；基地和堡垒增益点只放进点表、只留开关，没有规则。
 - `enable_outpost=true` 仅用于 UC，UC 过洞与不过洞两张表都提供前哨点；UL 与神秘地图设置为 false，其四张点表没有前哨点。
-- `enable_rough_terrain` 属于地图 profile；`direct_region_pairs` 属于所选点表，六张表分别维护。
+- 起伏通道和 `direct_region_pairs` 都属于所选点表，六张表分别维护。没有单独的起伏开关，表里写了什么就走什么（2026-11-30 用户确认）。
 
 区域数据示例：
 
 ```yaml
 regions:
   - name: <user_region_name>
-    priority: <integer priority used only on polygon overlap>
     polygons:
       - [[x1, y1], [x2, y2], [x3, y3], ...]
 ```
@@ -288,63 +451,81 @@ regions:
 
 points:
   - id: <unique_int32_point_id>
-    property: <user_assigned_property>
+    property: <home|patrol|retake|outpost>
     xy: [x, y]
     region: <user_assigned_region>
-  - id: <tunnel_center_point_id>
-    property: tunnel_center
-    xy: [x, y]
-    # tunnel center has no region
+  - id: 201                                    # 己方前哨增益点
+    property: own_outpost_gain
+    xy: [11.15, 4.43]
+    region: mid
 
 tunnels:
-  - id: <tunnel_id>
-    center_point_id: <tunnel_center_point_id>
-    alignment_point_ids: [<side_point_a>, <side_point_b>]
+  - id: <tunnel_name>                         # 洞用名字当 ID，如 own_road_tunnel
+    corners: [[x, y], [x, y], [x, y], [x, y]]   # 折叠区四角
+    center: [x, y]                               # 洞中心
+    align:
+      - p: [x, y]                                # 一侧对正点
+        region: <user_assigned_region>
+      - p: [x, y]                                # 另一侧对正点
+        region: <user_assigned_region>
 
 rough_crossings:
-  - id: <rough_crossing_id>
-    alignment_point_ids: [<side_point_a>, <side_point_b>]
+  - id: <rough_crossing_name>                 # 和洞一样用名字，如 own_road_bumps
+    corners: [[x, y], [x, y], [x, y], [x, y]]   # 起伏路段四角
+    center: [x, y]                              # 起伏路段中心
+    align:
+      - p: [x, y]                                # 一侧对正点
+        region: <user_assigned_region>
+      - p: [x, y]                                # 另一侧对正点
+        region: <user_assigned_region>
 
 direct_region_pairs:
   - [<region_a>, <region_b>]
-
-selectors:
-  home: <home_point_id>
-  patrol: [<patrol_point_id_1>, <patrol_point_id_2>]
-  retake: []
-  outpost: []
 ```
 
-`property` 是每个点的性质/用途，由用户逐点填写。每张表的所有点、洞记录和起伏记录位于同一个点表配置项中；洞 ID、中心点 ID 和两侧点 ID 同属一条洞记录。点本身只在 `points` 中定义一次，洞/起伏记录通过 ID 引用，不复制坐标。标定样本位于地图级 `calibration`，不属于任何点表。
+`property` 是每个点的用途，取 home、patrol、retake、outpost 或六种增益点用途名之一（`own_outpost_gain`、`enemy_outpost_gain`、`own_fortress_gain`、`enemy_fortress_gain`、`own_base_gain`、`enemy_base_gain`），由用户逐点填写；D 只按 `property` 选点。每张表的所有点、洞记录和起伏记录位于同一个点表配置项中；洞 ID、折叠区四角、洞中心和两侧对正点同属一条洞记录，记录自带这些坐标，不引用 `points` 中的 ID。点本身只在 `points` 中定义一次。标定样本位于地图级 `calibration`，不属于任何点表。
 
-地图图像/点位坐标框架：五张图像均随 `maps.yaml` 配套提供，UC/UL 各包括官方图和实地 map 图，神秘地图图像标注点 ID/性质；所有点坐标与 region 多边形顶点均以米记录。UC/UL 点表坐标应使用官方图坐标还是校准后的 decision 坐标，当前尚未规定；该选择决定 B 如何组合红蓝标定与官方图到 map 标定，需先确认后才能冻结点表坐标契约。神秘地图不应用这两项标定，其点表坐标按神秘地图图像采用的坐标框架记录。
+地图图像/点位坐标框架：五张图像均随 `maps.yaml` 配套提供，UC/UL 各包括官方图和实地 map 图，神秘地图图像标注点 ID/性质；所有点坐标与 region 多边形顶点均以米记录。UC/UL 点表坐标和 region 多边形按官方图坐标系记录；实地 map 图的坐标系就是 Nav2 定位使用的 `map` 系，B 用洞中心样本建立官方图坐标系到 `map` 系的相似变换，红蓝两局共用同一份。神秘地图不应用这两项标定，其点表坐标按神秘地图图像采用的坐标框架记录。
 
-`UC` 与 `UL` 必须分别提供 2 到 6 条 `tunnel_center_samples`。每条包含一个 tunnel ID、该洞中心在官方图中的坐标，以及同 ID 洞中心在实地 map 中的坐标。洞 ID 与中心坐标作为一条标定样本整体使用；同一批样本拟作为红蓝标定和官方图到 map 标定的共同输入，变换公式与拟合方式待确认。神秘非官方地图关闭两项标定，不提供标定样本。样本与过洞/不过洞点表相互独立；它们不能用来生成、筛选或补全任一张点表。
+`tunnel_center_samples` 可以不填。填了就是 2 到 6 条，每条包含一个洞名、该洞中心在官方图中的坐标，以及同一条洞中心在实地 map 中的坐标。它们只用来在离线工具里解出官方图坐标系到 Nav2 `map` 系的相似变换，解出的变换写在 profile 的 `transform` 里，红蓝两局共用同一份。神秘非官方地图关闭两项标定，不需要变换，也不提供标定样本。样本与过洞/不过洞点表相互独立；它们不能用来生成、筛选或补全任一张点表。
 
-如果地图没有前哨任务，`enable_outpost` 显式为 false，retake/outpost ID 列表显式为空；这类地图按血弹回家规则和人工指定的巡逻名单选择移动点。
+如果地图没有前哨任务，`enable_outpost` 显式为 false，表中没有 `property` 为 retake 或 outpost 的点；这类地图按血弹回家规则和 patrol 点选择移动点。
 
 目前已明确三类地图：`UC`、`UL` 和神秘非官方地图；每类有过洞/不过洞两张点表。输入 `map_type` 和 `enable_tunnel` 即唯一选择一张表。标定开关和 tunnel center 样本只随地图类型选择，不随 `enable_tunnel` 变化，也不依赖所选点表。五张图像、区域和六张点表同处 `maps.yaml`。
 
-| `map_type` | `enable_tunnel` | 选用点表 | 两项标定 | 前哨 |
-| --- | --- | --- | --- | --- |
-| `UC` | `true` | UC 过洞 | 开启 | 有 |
-| `UC` | `false` | UC 不过洞 | 开启 | 有 |
-| `UL` | `true` | UL 过洞 | 开启 | 无 |
-| `UL` | `false` | UL 不过洞 | 开启 | 无 |
-| `unofficial_mystery` | `true` | 神秘地图过洞 | 关闭 | 无 |
-| `unofficial_mystery` | `false` | 神秘地图不过洞 | 关闭 | 无 |
+| `map_type` | `enable_tunnel` | 选用点表 | 两项标定 | 资源开关 | 前哨 | 基地、堡垒增益点 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `UC` | `true` | UC 过洞 | 开启 | 全开 | 有 | 有 |
+| `UC` | `false` | UC 不过洞 | 开启 | 全开 | 有 | 有 |
+| `UL` | `true` | UL 过洞 | 开启 | 全关 | 无 | 无 |
+| `UL` | `false` | UL 不过洞 | 开启 | 全关 | 无 | 无 |
+| `unofficial_mystery` | `true` | 神秘地图过洞 | 关闭 | 未知 | 无 | 未知 |
+| `unofficial_mystery` | `false` | 神秘地图不过洞 | 关闭 | 未知 | 无 | 未知 |
 
-每张点表的洞表使用该地图/构型自己的洞数，可以与其他表不同；不过洞表显式填写 `tunnels: []`。一个洞记录把 tunnel ID、中心点 ID 和两个侧对正点 ID 放在一起。两侧点提供坐标和人工填写的 region，中心点提供洞内连续通过位置；中心点不属于 region。三个坐标共同确定洞的位置与轴线。两侧点不带固定行进方向：从哪一侧 region 出发，就用哪侧点作入口、另一侧点作出口；反向时交换入口和出口，中心点不变。点表不固定洞数或洞名，路由不写死洞坐标。
+每张点表的洞表使用该地图/构型自己的洞数，可以与其他表不同；不过洞表显式填写 `tunnels: []`。每张点表里洞和起伏只能有一种（2026-11-30 用户确认）：过洞表只有洞、没有起伏，过洞开启时起伏一定关着，哪怕地图上真有起伏；不过洞表没有洞，跨区域只走起伏或直接跨区。一个洞记录把 tunnel ID、洞中心坐标和两个侧对正点（各带坐标与人工填写的 region）放在一起。中心点提供洞内连续通过位置，不判 region。三个坐标共同确定洞的位置与轴线。两侧点不带固定行进方向：从哪一侧 region 出发，就用哪侧点作入口、另一侧点作出口；反向时交换入口和出口，中心点不变。点表不固定洞数或洞名，路由不写死洞坐标。
 
-起伏通道不固定使用任何 region 名称或固定区域配对。地图显式声明 `enable_rough_terrain`；无起伏时关闭并显式填写 `rough_crossings: []`。有起伏时，每条通道只输入两个侧点 ID。B 从两个点的人工 region 得到连接关系；本次路线从哪侧出发，就用该侧点作入口、另一点作出口，反向时交换。点数、区域名称、位置和通道数量都由 profile/点表数据决定，不写入起伏执行算法。起伏执行器依次导航到这两个点，不折叠、不展开。
+起伏通道不固定使用任何 region 名称或固定区域配对。没有单独的起伏开关：表里写了起伏记录就走起伏，没写就不走；无起伏时显式填写 `rough_crossings: []`。有起伏时，记录格式和洞一样（2026-12-01 用户确认）：名字、四角、中心、两个对正点（各带坐标与人工填写的 region），不引用点表 ID；B 执行起伏时只用两个对正点。B 从两个对正点的人工 region 得到连接关系；本次路线从哪侧出发，就用该侧点作入口、另一点作出口，反向时交换。点数、区域名称、位置和通道数量都由 profile/点表数据决定，不写入起伏执行算法。起伏执行器依次导航到这两个点，不折叠、不展开。
 
 通行关系由当前选中的完整点表提供：同 region 直接导航；该表 `direct_region_pairs` 中的 region 对直接导航；洞边和起伏边分别由该表的洞记录和起伏通道记录给出。对实际存在同侧 low↔high 直达关系的地图/构型，必须将对应区域对列入该表。其余跨 region 组合没有通行边，不执行。六张表分别定义关系，不从另一表继承。
 
-B 从所选点表的 region 与通行数据构造图。`enable_tunnel=false` 时选择不过洞表且不建立洞边；`enable_tunnel=true` 时选择过洞表并使用该表的洞边。`enable_rough_terrain=false` 时不建立起伏边；开启时才可使用所选点表声明的起伏边。同 region 和 `direct_region_pairs` 是普通导航边。仅有洞边的路线沿用 UC B 规则：优先最少洞数；在当前可行的最少洞数洞中，按本车当前位置到洞中心的距离选择最近者；每次到洞出口后重新按当时位置选择下一洞。只存在一条起伏边路线时，按配置的两侧点确定方向并通过；包含多条起伏边、或洞与起伏边可组合出多条路线时的路线代价/优先规则尚未定义，见第 15 节。若当前表和开关没有可达路线，不执行该跨 region 请求。更换 profile/点表后不沿用旧表连接关系。
+### 4.2 加载检查
 
-地图中的点表坐标与区域多边形都以米记录。UC/UL 的 profile 打开红蓝标定和官方图到实地 map 标定，并提供地图级 tunnel center 样本；样本分别如何拟合/定义两项变换尚待确认。神秘非官方地图不应用这两项标定。以上开关由 `map_type` 选出的 profile 决定，不由 `enable_tunnel` 决定。具体点表源坐标框架、变换公式及顺序尚待确认。操作手点沿用 A 转换到己方 decision 坐标后交给 B 的既有处理。
+启动时加载所选地图和点表，下面任何一条不满足就不启动（2026-11-30 用户确认）：
 
-区域分类读取 `regions` 中的 priority 与多边形：若位置同时落入多个 region，选 priority 较高者；每个 region 可有多个多边形。region 名称和多边形由各 profile 提供。区域多边形用于分类本车位姿和操作手坐标；点表中普通点及通道侧点的 region 仍由用户手工填写，多边形分类不自动改写点表标签。洞中心不判 region。穿越期间区域保持为起点 region；到达另一侧对正点后更新为终点 region。
+1. `map_type` 是三张地图之一，`enable_tunnel` 是 true 或 false。
+2. 两项资源开关、前哨开关、基地增益点开关、堡垒增益点开关都显式写了。
+3. 所选点表恰好一个 home 点；`property` 只会是 home、patrol、retake、outpost 或六种增益点用途名之一。
+4. 每个点落在自己写的 region 里；不同 region 的多边形不重叠。
+5. 洞两侧、起伏通道两侧的 region 存在且不同；`direct_region_pairs` 里的 region 存在。
+6. 前哨开关开着的地图，每张表都有 retake 点和 outpost 点；关着的地图没有这两种点。增益点开关开着的地图，对应的增益点可以有；关着的地图没有。某张表没有某种增益点时，用到它的规则跳过（UC 不过洞表就没有前哨增益点）。
+7. 洞和起伏只能有一种：过洞表的 `rough_crossings` 为空，不过洞表的 `tunnels` 为空。
+8. 标定样本可以不填；填了就检查：2 到 6 条，洞名在过洞表里存在。UC 和 UL 必须带 `transform`（缩放、旋转角、平移都是有限数，缩放大于 0）。
+
+B 从所选点表的 region 与通行数据构造图。`enable_tunnel=false` 时选择不过洞表且不建立洞边；`enable_tunnel=true` 时选择过洞表并使用该表的洞边。所选点表声明的起伏边按起伏通行，表里没有就不走。同 region 和 `direct_region_pairs` 是普通导航边。仅有洞边的路线沿用 UC B 规则：优先最少洞数；在当前可行的最少洞数洞中，按本车当前位置到洞中心的距离选择最近者；每次到洞出口后重新按当时位置选择下一洞。只存在一条起伏边路线时，按配置的两侧点确定方向并通过；包含多条起伏边、或洞与起伏边可组合出多条路线时的路线代价/优先规则尚未定义，见第 15 节。若当前表和开关没有可达路线，不执行该跨 region 请求。更换 profile/点表后不沿用旧表连接关系。
+
+地图中的点表坐标与区域多边形都以米记录，UC/UL 使用官方图坐标系。UC/UL 的 profile 打开红蓝标定和官方图到实地 map 标定，并带有解出的相似变换 `transform`，B 直接加载它，红蓝两局共用同一份；洞中心样本只是可选的离线标定输入。神秘非官方地图不应用这两项标定。以上开关由 `map_type` 选出的 profile 决定，不由 `enable_tunnel` 决定。操作手点沿用 A 转换到己方 decision 坐标后交给 B 的既有处理。
+
+区域分类读取 `regions` 中的多边形：位置落在哪个 region 的多边形里就属于哪个 region；每个 region 可有多个多边形，不同 region 的多边形不重叠。region 名称和多边形由各 profile 提供。区域多边形用于分类本车位姿和操作手坐标；点表中普通点及通道侧点的 region 仍由用户手工填写，多边形分类不自动改写点表标签。洞中心不判 region。穿越期间区域保持为起点 region；到达另一侧对正点后更新为终点 region。
 
 运行时只传 `map_type` 与 `enable_tunnel` 两个地图/构型选择参数：先选地图类型，再按是否过洞加载该地图下对应的完整点表。标定开关与样本只按地图类型读取，不随点表切换。操作手点继续沿用现有处理。
 
@@ -444,6 +625,8 @@ flowchart LR
 | `/aim_executor/command` | `rm2027_interfaces/msg/AimCommand` | C → 外部自瞄 | 转发当前自瞄意图 |
 | `/aim_executor/receipt` | `rm2027_interfaces/msg/AimReceipt` | 外部自瞄 → C | `request_id`，表示收到对应意图 |
 | `/aim_executor/result` | `rm2027_interfaces/msg/AimReceipt` | C → D | 匹配回执的 `request_id`，供 D 关联当前请求 |
+| `/aim_executor/has_target`（名称待定） | `std_msgs/Bool`（类型待定） | 外部自瞄 → C | 当前是否有打击目标，只报有无（2026-11-30 新增需求，已暂停） |
+| `/gimbal_scan_cmd`（名称待定） | `std_msgs/Float32`（类型待定） | C → 桥 | 让云台转指定角度找目标的角度；桥转发到电控，线协议待定，电控不回反馈（2026-11-30 新增需求，已暂停） |
 
 `RefereeIntent.msg` 字段为 `uint64 request_id`、`uint8 operation`、`uint16 ammo_amount`、`uint8 posture`、`bool strengthened`。`operation`：1 REMOTE_AMMO，2 LOCAL_AMMO，3 REMOTE_HP，4 POSTURE。`ammo_amount` 仅用于 LOCAL_AMMO，必须为正且是 10 的整数倍；`posture` 仅用于 POSTURE，1 进攻、2 防御、3 移动；`strengthened` 仅用于姿态强化。`request_id` 由调用方分配且在树重建后不复用，不下传裁判桥。
 
@@ -476,37 +659,39 @@ D 的 AimClient 在四个业务字段变化时生成新的 `request_id` 并发�
 | B → D | 转换后的本车位姿与执行 phase | D 用位姿选择目标；用 phase 处理过洞阶段意图 |
 | B ↔ 电控 | B 发模式、折叠/展开命令；读取实际模式和机构状态 | 按 `/chassis_mode` 与 `/fold_state` 反馈推进对应执行节点 |
 | B ↔ Nav2 | B 发送普通目标或洞连续途经姿态目标 | Nav2 Action 的 goal/result/cancel 由 B 的 goal handle 管理 |
-| C ↔ 外部自瞄 | 当前 `AimCommand` 与 `AimReceipt` | 按 `request_id` 匹配；receipt 只确认收到 |
+| C ↔ 外部自瞄 | 当前 `AimCommand` 与 `AimReceipt`；自瞄回报有无打击目标（2026-11-30 新增，话题待定，已暂停） | 按 `request_id` 匹配；receipt 只确认收到 |
+| C → 桥 → 电控 | 让云台转指定角度找目标的角度指令（2026-11-30 新增，线协议待定，已暂停） | 电控不回反馈；C 只看自瞄的有无目标回报 |
 
-`RefereeState` 的地图/位置字段中，D 不读取、不依赖队友位置 `heavy_x/y`、`standard_3_x/y`、`standard_4_x/y`，也不读取、不依赖敌方位置 `enemy_x/y[4]`。D 需要比赛阶段、己方 HP/弹量/资源、前哨状态和购买/复活资格等裁判业务状态；A 的宽消息即使包含位置，保底 D 仍不使用它们。B 读取 `referee_alive`、`game_progress`、`out_of_combat` 和操作手目标字段。B 与 D 均不需要队友/敌方位置来完成保底导航决策。
+`RefereeState` 的地图/位置字段中，D 不读取、不依赖队友位置 `heavy_x/y`、`standard_3_x/y`、`standard_4_x/y`，也不读取、不依赖敌方位置 `enemy_x/y[4]`。D 需要比赛阶段、己方 HP/弹量/资源、前哨状态和购买资格等裁判业务状态；A 的宽消息即使包含位置，保底 D 仍不使用它们。B 读取 `referee_alive`、`game_progress`、`out_of_combat` 和操作手目标字段。C 读取己方当前血量、上限血量和 `out_of_combat`，只用于掉血后找目标（2026-11-30 新增，该功能暂停，见第 15 节第 12 项）。B、C 与 D 均不需要队友/敌方位置来完成保底导航决策。
 
 #### `/referee/state` 的消费范围
 
 | 消费者 | 使用的数据 | 忽略的数据 |
 | --- | --- | --- |
-| D | 比赛阶段、己方 HP/弹量/资源、前哨状态、购买/复活资格等决策所需裁判业务状态 | 队友和敌方坐标，包括 `heavy_x/y`、`standard_3_x/y`、`standard_4_x/y`、`enemy_x/y[4]`；操作手坐标不作为自主点 ID |
+| D | 比赛阶段、己方 HP/弹量/资源、前哨状态、购买资格等决策所需裁判业务状态 | 队友和敌方坐标，包括 `heavy_x/y`、`standard_3_x/y`、`standard_4_x/y`、`enemy_x/y[4]`；操作手坐标不作为自主点 ID |
 | B | `referee_alive`、`game_progress`、`out_of_combat`、操作手目标存在标志与坐标 | 队友和敌方坐标 |
+| C | 己方当前血量、上限血量、`out_of_combat`（掉血后找目标用，2026-11-30 新增；该功能暂停，见第 15 节第 12 项） | 队友和敌方坐标、其余业务字段 |
 
 ## 6. 区域路由与过洞开关
 
-`enable_tunnel` 是必填运行参数。它与 `map_type` 一起选择六张完整点表之一；每张表分别维护点、洞/起伏通道、战略点清单和直接跨区关系。地图 profile 的 `enable_rough_terrain` 再决定所选表中的起伏边是否参与路由。
+`enable_tunnel` 是必填运行参数。它与 `map_type` 一起选择六张完整点表之一；每张表分别维护点、洞或起伏通道（只能有一种）和直接跨区关系，表里写了什么就走什么。
 
 ### 6.1 过洞开启
 
-`enable_tunnel=true` 时，B 只读取该地图过洞表中的洞边；`enable_tunnel=false` 时只读取不过洞表且不建立洞边。仅有洞边参与候选的路线按 UC B 规则优先最少洞数；在能推进到当前段目标的最少洞数候选中，选择本车当前位置到下一洞中心距离最近的洞。每个洞完成后重新用当前位置选择下一洞。没有可行洞路线时不改走未配置的跨区域导航。所选表中的起伏边只有 `enable_rough_terrain=true` 时才参与路由；其与直接边或洞边重叠，以及同时存在多条起伏/洞起伏混合路线时的优先规则列入第 15 节。
+`enable_tunnel=true` 时，B 只读取该地图过洞表中的洞边；`enable_tunnel=false` 时只读取不过洞表且不建立洞边。每张表里洞和起伏只能有一种，所以不存在洞和起伏混合的路线。候选路线按通行段最少优先；段数相同时，洞候选取本车当前位置到下一洞中心最近的（沿用 UC 规则），起伏候选取到入口侧点最近的；每个通行段完成后按当前位置重新选下一段（2026-11-30 用户确认，洞和起伏用同一条规则）。没有可行路线时不改走未配置的跨区域导航。
 
 每个洞完成后更新到出口对正点的 region，再根据当前位姿和最终目标在当前所选点表上重选剩余路线。洞的位置与几何轴线由两侧对正点和中心点坐标决定；连接 region 由两侧点的人工标签决定。本次行进方向由出发 region 决定，不由点表顺序决定。区域间可能经过哪些中间 region 不在算法中写死；改变 `map_type` 或 `enable_tunnel` 后，路由使用新选择的完整点表。
 
 ### 6.2 过洞关闭
 
-`enable_tunnel=false` 时加载不过洞点表，不进入洞路由、不选择洞、不提交洞用 `NavigateThroughPoses`、不发折叠或展开命令。仅当地图 `enable_rough_terrain=true` 时，该表中的起伏边才按起伏执行器通行；关闭时起伏边不参与路由。同 region 和当前表的 `direct_region_pairs` 按普通导航处理。没有配置可用通行关系的跨 region 请求不执行。
+`enable_tunnel=false` 时加载不过洞点表，不进入洞路由、不选择洞、不提交洞用 `NavigateThroughPoses`、不发折叠或展开命令。该表中的起伏边按起伏执行器通行。同 region 和当前表的 `direct_region_pairs` 按普通导航处理。没有配置可用通行关系的跨 region 请求不执行。
 
 | 当前点表 | 可用通行关系 |
 | --- | --- |
 | 同 region | 普通导航 |
 | 当前点表 `direct_region_pairs` 中的 region 对 | 普通导航，不触发洞或起伏流程 |
 | `enable_tunnel=true` 且过洞点表含该洞连接 | 按洞执行器通行 |
-| 当前表含起伏连接且地图 `enable_rough_terrain=true` | 按起伏执行器通行 |
+| 当前表含起伏连接 | 按起伏执行器通行 |
 | 其他跨 region 关系 | 不执行，不提交导航目标 |
 
 不按 region 名称推断地图之间的对应关系或通行关系。`enable_tunnel` 只选择该地图内的一张点表，不更改地图级标定。两张表都是该构型的完整点表；过洞表可包含洞记录，不过洞表的 `tunnels` 必须为空；两张表都可包含按地图开关门控的起伏记录。
@@ -537,7 +722,7 @@ D 的 AimClient 在四个业务字段变化时生成新的 `request_id` 并发�
 
 ### 7.3 起伏通行
 
-当 `enable_rough_terrain=true` 且路由选中一条起伏边时触发。B 根据起点 region 从该通道的两个对正点中选择入口和出口：
+当路由选中一条起伏边时触发。B 根据起点 region 从该通道的两个对正点中选择入口和出口：
 
 1. 以 `NavigateToPose` 到入侧起伏对正点。
 2. 入口段成功后，持续请求 FOLLOW（模式 3），直到 `/chassis_mode` 回报 FOLLOW。
@@ -565,7 +750,7 @@ A 按原始 `map_target_x/y` 是否为 `(0,0)` 产生 `has_operator_target`，�
 
 到达最终人工目标后，根据裁判 `out_of_combat` 连续累计 10 秒；期间再次交战则清零。没有 60 秒或其他操作手任务超时。新坐标到来时清除原到达/脱战计时。
 
-操作手坐标与自主目标共用同一套通行开关和路由表：根据所选地图、`enable_tunnel` 选出的点表及该地图的起伏开关进行路由。人工目标不吸附到点表 ID。
+操作手坐标与自主目标共用同一套路由表：根据所选地图和 `enable_tunnel` 选出的点表进行路由。人工目标不吸附到点表 ID。
 
 ## 9. 业务 Action 和等待语义
 
@@ -579,9 +764,9 @@ B 的一次导航 Action 只有成功与取消两种终态：
 
 过洞期间 phase 为 2，D 沿 UC B 设计在该 phase 抑制开火意图。起伏流程使用普通 `NavigateToPose`，保持 phase 1；本方案不扩展 UC 的 phase 编码。
 
-D 替换导航目标时，旧 B Action Goal 进入 CANCELED，新 Goal 成为 B 当前请求。人工占用或已提交洞/起伏通行期间，新 Goal 可保持 RUNNING 并由 B 暂存；物理通行完成后 B 执行最新目标。B 取消普通 Nav2 导航时仅取消自己的 goal handle。已经提交的洞用 `NavigateThroughPoses` 是否在 D 显式取消时继续到出口，UC 设计对“改目标/新人工坐标”有明确等待规则，但未单独定义显式 cancel 的完成顺序，列入第 15 节。
+D 替换导航目标时，旧 B Action Goal 进入 CANCELED，新 Goal 成为 B 当前请求。人工占用或已提交洞/起伏通行期间，新 Goal 可保持 RUNNING 并由 B 暂存；物理通行完成后 B 执行最新目标。B 取消普通 Nav2 导航时仅取消自己的 goal handle。D 显式取消时一样处理：Action 立刻按取消结束，B 把最新目标记下，已提交的洞或起伏走到出口、恢复 ROTOR 后再执行（沿用 27BT-UC 的做法，2026-11-30 用户确认）。
 
-没有可用通行关系时，B 不发送 Nav2 目标且不报告成功，当前业务 Action 保持 RUNNING。此状态的 phase 显示值未定义。Nav2 对普通导航或穿洞返回 ABORTED、外部取消等非成功结果后的行为也未定义；本方案不补自动重试、超时或 FAILED 终态。
+没有可用通行关系时，B 不发送 Nav2 目标且不报告成功，当前业务 Action 保持 RUNNING，phase 保持 0。Nav2 只有成功和执行中两种情况，没有失败；B 不设 FAILED 终态，不重试，不自行放弃任务（沿用 27BT-UC，2026-11-30 用户确认）。
 
 ## 10. B 的行为树和运行状态
 
@@ -636,13 +821,18 @@ ReactiveSequence(BRoot)
 | 项目 | UC B 设计 | BBT 方案 |
 | --- | --- | --- |
 | 地图和点表 | 该版列出固定几何配置布局 | 几何数据与数量均由地图配置提供；更换地图不改决策规则 |
-| 点表选择 | UC 当前几何配置 | `map_type` 与 `enable_tunnel` 两个参数选择 UC/UL/神秘地图的过洞/不过洞六张独立点表 |
+| 点表选择 | UC 当前几何配置 | `map_type` 与 `enable_tunnel` 两个参数选择 UC/UL/神秘地图的过洞/不过洞六张独立点表；地图只在启动时选择，换地图重启整套运行 |
+| 资源开关 | 该版按 UC 规则写死 | 规则骨架共用，由地图 profile 的 `resources` 两项、`enable_outpost`、`enable_base_gain`、`enable_fortress_gain` 开关决定：UC 有前哨增益点补给和远程兑换，UL 只有补给区回血；决策只读开关，不按地图名分支（2.2 节） |
 | 无前哨地图 | 该版没有本方案的 profile 开关 | `enable_outpost` 关闭时不选 retake/outpost，资源优先级之后按该图巡逻规则运行 |
+| 前哨任务 | 该版没有本方案的前哨触发条件 | 按 2.3 节：己方前哨血量为 0 或控制码不是 0 时去 retake 点，对方前哨控制码不是 0 时去 outpost 点，己方优先 |
+| 开局 | UC 决策带固定开局（先导航 136、153，到位后让自瞄打对面前哨） | BBT 不设固定开局，比赛开始即按 2.1 节选目标；打前哨只在到达 retake 点、outpost 点后指定 |
+| 前哨任务的开火 | UC 固定开局到位后指定打对面前哨 | 到 retake 点、outpost 点后优先打前哨；打前哨期间本车掉血超过待定比例时改为自由开火（2.6 节） |
+| 掉血后找不到目标 | 该版没有 | 掉血超过待定比例、未脱战且自瞄无目标时，C 经桥给电控发角度让云台转过去找，直到自瞄有目标；已暂停，等看过自瞄源码后再定，线协议待定 |
 | 场地坐标 | 示例采用固定 28×15 | 每图自定米制坐标原点和轴向；总宽高不作为必填输入 |
 | 地图标定 | 使用 UC B 的标定变换 | UC/UL 使用地图级 tunnel ID 与同洞中心坐标样本，神秘地图关闭两类标定；样本独立于点表 |
 | 过洞 | 跨区按 tunnel graph，最少洞数优先；同为最少洞数时按当前位置到洞中心距离选择下一洞 | `enable_tunnel` 直接选择该地图的过洞或不过洞完整点表 |
 | 洞与点表 | 该版列出当前洞配置 | 六张完整点表同放一份地图数据中；各表含点 id/property/xy/region 及洞/起伏定义 |
-| 起伏通行 | 本方案新增 | 每图显式声明起伏开关和通道；每条只提供两个带人工 region 的侧点，执行时切 FOLLOW 通过并恢复 ROTOR，不折叠 |
+| 起伏通行 | 本方案新增 | 只出现在不过洞表里（洞和起伏二选一）；每条只提供两个带人工 region 的侧点，执行时切 FOLLOW 通过并恢复 ROTOR，不折叠 |
 | 区域连接 | UC 使用当前图的 region 和洞关系 | region 多边形由地图 profile 提供；洞边、起伏边和直接通行关系由所选点表提供，不写入 UC 当前图的区域名或拓扑 |
 | 操作手坐标 | UC 后续草案由 A 转成 decision 坐标 | B 延续该行为，不增加坐标声明或二次红蓝变换 |
 | A 的宽字段 | A 向 D 发布宽裁判状态 | 保留 UC 的宽字段接口；D 可接收宽消息但不读取或依赖队友/敌方位置，B 接收操作手目标，D 从 B 接收本车转换位姿 |
@@ -658,18 +848,22 @@ ReactiveSequence(BRoot)
 以下是该设计要求的行为核对，不表示已实现或已通过测试：
 
 - 提供 `map_type` 和 `enable_tunnel` 后，选择结果严格按第 4 节六行映射；不读取其他地图或构型选择参数。
-- D 与 B 收到相同的 `map_type`、`enable_tunnel`，分别从同一张表读取战略点选择器和几何；切换地图后巡逻环显式变成新表的巡逻顺序。
-- UC/UL 各提供同一组 2 到 6 条洞 ID 与中心坐标样本，拟作为两种地图级标定的共同输入；切换 `enable_tunnel` 不改变样本。标定公式和拟合验收规则确认后再核对结果。神秘地图不执行两类标定。
+- D 与 B 收到相同的 `map_type`、`enable_tunnel`，分别从同一张表读取各点的用途和几何；切换地图后巡逻环显式变成新表的巡逻顺序。
+- UC/UL 的 profile 带解出的相似变换，切换 `enable_tunnel` 不改变它；洞中心样本是可选的离线标定输入，填了就检查条数和洞名。神秘地图不执行两类标定。
 - `enable_tunnel=true` 时，读取该地图的过洞点表，洞入口、中心和出口来自该表，按设计中的 FOLLOW、折叠、中心/出口、展开、ROTOR 顺序执行。
 - `enable_tunnel=false` 时，选择不过洞点表，不运行洞树、不发送洞多位姿 Action、不发折叠/展开命令。
-- 地图无起伏时 `enable_rough_terrain=false` 且通道表为空；有起伏时开关打开后按配置的两个带人工 region 的对正点双向通行，执行期间为 FOLLOW，结束后恢复 ROTOR，不折叠。
+- 表里没有起伏记录时不走起伏，通道表为空；有起伏记录时按配置的两个带人工 region 的对正点双向通行，执行期间为 FOLLOW，结束后恢复 ROTOR，不折叠。
 - `enable_tunnel=false` 时使用所选地图的不过洞点表；该表若配置起伏边则按起伏流程执行，`direct_region_pairs` 中的跨 region 只作普通导航，不触发地形子树。
-- `enable_rough_terrain=false` 时即使所选表中存在起伏记录，也不选取或执行该起伏边；同侧 low↔high 仅在对应表的 `direct_region_pairs` 中声明后才普通导航。
+- 同侧 low↔high 仅在对应表的 `direct_region_pairs` 中声明后才普通导航。
 - 关闭洞时，通行表外的跨区域目标没有 Nav2 请求，且不报告到达成功。
 - 决策 `route_point_ids` 按顺序逐个作为普通目标执行，随后执行最终点。
 - 人工坐标优先于自主目标；洞或起伏通行已开始后，新任务在当前通行到出侧后处理。
 - B 取消只针对自己持有的 Nav2 goal；目标到达与通行反馈按 UC 的 Action/phase 语义返回。
 - 行为树和执行事实由独立 B 持有；D 重建不丢失 B 当前任务。
+- 己方前哨血量为 0 或控制码不是 0 时，D 的目标是 retake 点（血量为 0 且控制码为 0 时也去）；对方前哨控制码不是 0 时目标是 outpost 点；两者同时成立时先 retake；前哨状态未知时不选这两类点；`enable_outpost=false` 时不选这两类点。
+- 巡逻、回家和去 retake 点、outpost 点的路上，D 给 C 的是自由开火；B 报告到达后是优先打击前哨（retake 点上 `(2, 0, true, false)`，outpost 点上 `(2, 1, true, false)`）；比赛没进行时不开火。
+- UL profile 下不监控弹量、不选前哨点、不发自主购买，回家锁存只按血量。
+- 缺血缺弹时：只缺血回 home 点；缺弹时，UC 下本车在中央高地（mid）且有由我方完全控制的前哨阵地就去它的前哨增益点，否则回 home 点；到了补给点换弹补足到 150 发。
 - `/referee/intent` 与 `/referee/result` 按 request ID 对应；`/aim_executor/intent` 至外部自瞄匹配 receipt 后只报告接收，不报告命中。
 - `/referee/state` 可携带队友/敌方坐标，但 D 不消费它们；B 只消费操作手坐标与裁判生命/阶段/脱战字段。
 
@@ -677,16 +871,21 @@ ReactiveSequence(BRoot)
 
 以下内容是目前不能从用户已给要求或指定的 27BT-UC B 设计唯一推出的设计决定；在确认前不伪装成已定逻辑，也不加自动保护行为：
 
-1. **坐标与标定公式**：UC/UL 每条样本目前描述为同一 `tunnel_id` 在官方图和实地 map 图上的洞中心坐标。需要确认 2–6 对样本如何同时定义红蓝标定和官方图到 Nav2 `map` 的变换、各自的公式/坐标系/执行节点及组合顺序；还需确认 UC/UL 点表与 region 多边形究竟以官方坐标、己方 `decision` 坐标还是 field-map 坐标记录。没有这些定义，不能唯一写出点 ID 和 `/odom` 之间的正逆变换。关闭标定的神秘地图，其点表坐标与 Nav2 `map` 是否直接重合也需明确。还需明确地图级红蓝标定开关由哪个节点读取，避免与 A 已完成的操作手红蓝转换重复应用。
-2. **路由代价及边重合**：只含洞边时沿用 UC 的最少洞数、下一洞中心最近规则；只含唯一一条起伏边时按两侧点通过。若有多条起伏候选、洞和起伏可以组成不同路线，或同一 region pair 同时列为直达/洞/起伏边，优先级和路线代价待确认。
+1. **坐标与标定公式**：已确认：UC/UL 点表与 region 多边形以官方图坐标系记录（UC 即红方基准场地坐标）；实地 map 坐标系就是 Nav2 `map` 系；神秘地图不标定。标定在离线工具里做（2026-11-30 用户确认）：用洞中心对应点解相似变换，旋转加平移、缩放默认为 1，两个点唯一解，三个点及以上最小二乘；解出的变换写进地图 profile，B 直接加载，运行时不拟合。验收阈值沿用 27BT-UC 标定工具的默认值：点残差 0.05 米，留一残差 0.10 米（2026-12-01 用户确认）。神秘地图关闭标定，其点表坐标与 Nav2 `map` 是否直接重合仍待确认。红蓝部分已确认：map 变换红蓝两局共用同一份；`enable_red_blue_calibration` 只控制 A 是否对操作手坐标做红蓝转换；操作手目标坐标只在 UC 比赛下发，其他情况裁判系统一直下发 `(0,0)`，A 在任何变换之前判为无目标、不转发。
+2. **路由选择**：已定（2026-11-30 用户确认）：每张表里洞和起伏只能有一种，不存在混合路线；候选路线按通行段最少优先，段数相同时洞取下一洞中心最近、起伏取入口侧点最近，每走完一段重新选。
 3. **操作手释放边界**：不同坐标替换任务、到点后连续脱战 10 秒释放、比赛外清除任务与去重历史已定。`has_operator_target=false` 不建立新任务，也不清除现有任务；`referee_alive=0` 阻止建立新任务，但不会单独中断现有任务。
-4. **取消正在进行的通行**：目标替换或新人工坐标在已提交洞/起伏通行期间按既定语义暂存新任务，当前通行到出口后再执行。D 显式取消当前 Action 时，已提交 Nav2 洞穿越是否继续到出口以及 Action 何时进入 CANCELED，UC 文档没有分别规定。
-5. **Nav2 非成功结果**：普通 `NavigateToPose` 或洞 `NavigateThroughPoses` 返回 ABORTED/外部 CANCELED 的处理未定义。B 的业务 Action 没有 FAILED 终态；本文不自定重试、超时、冷却或恢复行为。
-6. **不可达目标的 phase**：不支持的 region pair 不提交 Nav2 目标，Action 保持 RUNNING；这种等待状态显示 phase 0、1 或其他值尚未定义。
-7. **途经点生产**：B 的 `route_point_ids` 接口及逐个普通导航语义已定；本文的 BBT 决策只产生最终战略点 ID，故当前发送空数组。若未来 D 需生成途经点，生成规则及它们能否跨 region 待另行确定。
-8. **C 的决策规则**：ROS 消息、接收回执及重发规则已定；BBT D 何时设置何种 `target_type/target_id`、`fire`、`free_fire` 尚未在当前保底决策逻辑中定义。不得根据 RefereeState 中的敌方位置字段自行推导。
-9. **地图在线切换**：本方案按启动参数选择地图和构型；运行中动态改 `map_type`/`enable_tunnel` 的行为未定义。
-10. **RefereeState 扩展字段类型**：本设计要求 A→D/B 的 `RefereeState` 携带 `has_operator_target`、`operator_target_x/y`；字段名和语义已定，但要冻结消息前还需明确其 ROS primitive 类型及版本兼容方式。
-11. **复活请求接口**：D 的免费/付费复活条件已写入第 2.5 节，但 A 的四种 `RefereeIntent.operation` 没有 REVIVE，也没有其他已定复活命令路径；复活的载荷、话题/桥接映射和回读结果合同待确认。
+4. **取消正在进行的通行**：已定（沿用 27BT-UC，2026-11-30 用户确认）：目标替换、显式取消或新人工坐标在已提交洞/起伏通行期间，Action 立刻按取消结束，B 记下最新目标，当前通行到出口、恢复 ROTOR 后再执行。
+5. **Nav2 非成功结果**：已定（2026-11-30 用户确认，与 27BT-UC 一致）：Nav2 只有成功和执行中，没有失败。B 不设 FAILED 终态，不重试，不自行放弃任务。
+6. **不可达目标的 phase**：已定（2026-11-30 用户确认）：没有走法的跨区目标不提交 Nav2 目标，Action 保持 RUNNING，phase 保持 0。
+7. **途经点生产**：已定（沿用 27BT-UC，2026-11-30 用户确认）：B 的 `route_point_ids` 接口保留，每个途经点当普通目标逐个走；BBT 决策只产生最终战略点 ID，当前发送空数组。
+8. **C 的决策规则**：D 给 C 的意图已定，见第 2.6 节。打前哨期间改为自由开火的规则已定（2.6 节）：从到点起受到的伤害比到点时多 120，“一次受到击打”的算法见 2.6 节（2026-11-30 用户确认）。前哨以外的 `target_type/target_id` 用法未定义。不得根据 RefereeState 中的敌方位置字段自行推导。前哨阵地的控制转化和前哨站重建机制（RMUC 2027 规则手册 V1.0.0，PDF 第 95、97 页）由用户核对后再讨论，讨论前不据此增加决策分支。
+9. **地图在线切换**：已定（2026-11-30 用户确认）：地图只在启动时选择，换地图重启整套运行，不做运行中切换。
+10. **RefereeState 字段类型**：已定（2026-11-30 用户确认）：`has_operator_target`、`operator_target_x/y` 在 27BT-UC 的消息定义里已经有，类型是 `bool`、`float32`、`float32`，BBT 直接沿用，不新增字段。
+11. **复活**：已定（2026-11-30 用户确认）：复活由电控处理，和决策无关；决策不发复活请求，也不需要知道电控用哪种方式。上位机线协议不增加复活指令（27BT-UC 也是这样：`RefereeIntent.operation` 只有 REMOTE_AMMO、LOCAL_AMMO、REMOTE_HP、POSTURE 四种，裁判载荷里没有复活资格字段）。
+12. **掉血后找不到目标时的云台搜索**：状态为暂停（2026-11-30 用户决定：等看过自瞄源码后再讨论，在此之前 C 和桥都不改）。已记录的需求：新增话题，由自瞄回报有无打击目标；本车掉血超过一定比例、未处于脱战状态且自瞄没有目标时，C 经桥给电控发角度，电控让云台转这个角度，不回反馈；条件仍在且仍无目标就再发，直到自瞄回报有目标。C 和桥的修改已获用户授权，但暂停期间不实施。恢复讨论时要定：掉血比例（以及是否与打前哨改自由开火的比例相同）、每次转的角度和方向、再发的间隔、找到目标后的处理、过洞中是否不找、判断是否放在 C 里、话题名与消息类型、电控线协议的角度指令。
+13. **前哨增益点补给**：已全部确定，见 2.5 节（2026-11-30 用户确认）。
 
-除此之外，用户定义的地图图像、各区域多边形、六张表中的点/洞/起伏坐标、点性质、region 标签、home、巡逻顺序以及 UC 前哨点清单都属于待填写数据，不由本文虚构。
+14. **神秘地图的规则**：两项资源开关未知（2026-11-30 用户确认），红蓝处理和地图数据也待定；现按关闭前哨、关闭两类标定填写，有新信息再改。
+15. **基地增益点、堡垒增益点**：已定（2026-11-30 用户确认）：只留开关、把点加进点表，现在不定规则。开关 `enable_base_gain`、`enable_fortress_gain`：UC 开、UL 关、神秘地图未知；UC 过洞表加入 205、207、210、212（第 4 节）。以后要定规则时可参考的规则事实（RMUC 2027 规则手册 V1.0.0，PDF 第 106、108 页）：己方基地增益点在七分钟阶段给激活的己方机器人 50% 防御、可兑换允许发弹量、解除虚弱；己方堡垒增益点只在己方前哨阵地不被己方控制时生效，给 50% 防御、射击热量冷却增益和“储备允许发弹量”；比赛 3 分钟后且己方控制对方前哨阵地时，可激活对方堡垒增益点，单次连续激活满 10 秒使对方基地护甲展开，激活者期间 100% 易伤。
+
+除此之外，用户定义的地图图像、各区域多边形、六张表中的点/洞/起伏坐标、点性质、region 标签、home、巡逻顺序和前哨点清单都属于待填写数据，不由本文虚构（UC 过洞表的点和巡逻顺序已给出，见第 4 节）。

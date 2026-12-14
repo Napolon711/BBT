@@ -1,213 +1,424 @@
 #!/usr/bin/env python3
-"""Whole BBT node, isolated DDS; no physical serial port or robot."""
-import json
+"""BBT 4 节点（D、B、A、C）ROS 2 集成测试：验证参数校验、不过洞与过洞联动、Nav2 Action、自瞄与裁判意图。"""
 import os
-os.environ['ROS_DOMAIN_ID'] = '196'
-os.environ['ROS_AUTOMATIC_DISCOVERY_RANGE'] = 'LOCALHOST'
+os.environ["ROS_DOMAIN_ID"] = "196"
+os.environ["ROS_AUTOMATIC_DISCOVERY_RANGE"] = "LOCALHOST"
+
 import resource
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
-import yaml
-import rclpy
-from rclpy.parameter import Parameter
-from rclpy.parameter_client import AsyncParameterClient
-from geometry_msgs.msg import PoseStamped
-from nav_msgs.msg import Odometry
-from std_msgs.msg import Float64MultiArray, Int32, Int32MultiArray, String
-from rm2027_interfaces.msg import AimCommand, RefereeIntent, RobotStatus, SentryCommand, SentryInfo
 
-repo = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(repo / "tools"))
-from bbt_processes import failed_process, read_process_logs, start_bbt, stop_bbt
+import rclpy
+from nav2_msgs.action import NavigateThroughPoses, NavigateToPose
+from nav_msgs.msg import Odometry
+from rclpy.action import ActionServer, CancelResponse
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rm2027_interfaces.msg import (
+    AimCommand,
+    AimReceipt,
+    RefereeIntent,
+    RefereeSummary,
+    SentryCommand,
+)
+from std_msgs.msg import UInt8
 
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-rclpy.init()
-node = rclpy.create_node('bbt_node_test')
-goals, traces = [], []
-referee_intents, purchase_commands = [], []
-aim_intents, attack_commands = [], []
-node.create_subscription(PoseStamped, '/goal_pose', goals.append, 10)
-node.create_subscription(String, '/sentry/decision_trace', lambda m: traces.append(json.loads(m.data)), 10)
-node.create_subscription(RefereeIntent, '/referee/intent', referee_intents.append, 20)
-node.create_subscription(SentryCommand, '/referee/sentry_command', purchase_commands.append, 20)
-node.create_subscription(AimCommand, '/aim_executor/intent', aim_intents.append, 20)
-node.create_subscription(Int32MultiArray, '/sentry/attack_cmd',
-                         lambda msg: attack_commands.append(list(msg.data)), 20)
-refpub = node.create_publisher(Float64MultiArray, '/referee/summary', 10)
-infopub = node.create_publisher(SentryInfo, '/referee/sentry_info', 10)
-navstatuspub = node.create_publisher(Int32, '/nav_status', 10)
-intentpub = node.create_publisher(RefereeIntent, '/referee/intent', 10)
-idpub = node.create_publisher(RobotStatus, '/referee/robot_status', 10)
-odompub = node.create_publisher(Odometry, '/odom', 10)
-foldpub = node.create_publisher(Int32, '/gimbal_fold_state', 10)
-sourcepub = node.create_publisher(String, '/sentry/data_source', 10)
-parameter_client = AsyncParameterClient(node, '/bbt_decide')
-root = Path(__file__).resolve().parents[1]
-ref = Float64MultiArray(data=[4., 400., 400., 20., 1000., 1000., 0., 1., 300., 100., 10000., 0., 0., 1000.])
-info = SentryInfo()
-info.exchanged_projectile_allowance = 100
-info.remote_allowance_exchange_times = 3
-info.remote_hp_exchange_times = 2
-info.out_of_combat = True
-info.team_allowance_exchangeable = 500
-info.posture = 1
-odom = Odometry()
-odom.pose.pose.orientation.w = 1.
-reported_id = None
 
 
-# Ordinary navigation deliberately has no planner/controller Action substitute.
-
-def pump(seconds):
-    end = time.monotonic() + seconds
-    while time.monotonic() < end:
-        refpub.publish(ref)
-        infopub.publish(info)
-        if reported_id is not None:
-            idpub.publish(RobotStatus(robot_id=reported_id))
-        odompub.publish(odom)
-        foldpub.publish(Int32(data=4))
-        if goals:
-            navstatuspub.publish(Int32(data=2))
-        rclpy.spin_once(node, timeout_sec=.03)
+def spin_until(predicate, timeout, step_fn=None, description="condition"):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if step_fn is not None:
+            step_fn()
+        if predicate():
+            return
+        time.sleep(0.02)
+    raise AssertionError("timeout waiting for " + description)
 
 
-def stop(proc):
+def stop_proc(proc):
+    if proc is None or proc.poll() is not None:
+        return
     proc.terminate()
     try:
-        proc.wait(timeout=3)
+        proc.wait(timeout=3.0)
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait()
 
 
-processes = {}
-with tempfile.TemporaryDirectory(prefix='bbt-node-test-') as tmp:
-    config = Path(tmp) / 'decision.yaml'
-    source = yaml.safe_load((root / 'config/decision.yaml').read_text())
-    source['geometry_reference'] = 'red'
-    source['field_to_map'] = dict(enabled=True, dx=0., dy=0., dyaw_deg=0.)
-    config.write_text(yaml.safe_dump(source))
-    base_args = [sys.argv[1], '--ros-args', '-p', f'config_file:={config}',
-                 '-p', f'tree_file:={root}/trees/main.xml']
-    for invalid in ('', 'auto', 'green'):
-        args = base_args + (['-p', 'own_team:=' + invalid] if invalid else [])
-        result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                timeout=3, text=True)
-        assert result.returncode != 0 and 'own_team' in result.stdout, result.stdout
-    home = next(p for p in source['points'] if p['zone'] == 'home')
-    for own_team in ('red', 'blue'):
-        expected = (home['x'], home['y']) if own_team == 'red' else (28. - home['x'], 15. - home['y'])
-        odom.pose.pose.position.x, odom.pose.pose.position.y = expected[0] + .7, expected[1]
-        reported_id = None
-        goals.clear()
-        traces.clear()
-        referee_intents.clear()
-        purchase_commands.clear()
-        aim_intents.clear()
-        attack_commands.clear()
-        with open(Path(tmp) / f'{own_team}.log', 'w+') as log:
-            def start():
-                global processes
-                executables = dict(zip(
-                    ("referee_executor_node", "aim_executor_node",
-                     "navigation_executor_node", "bbt_decide_node"),
-                    (sys.argv[3], sys.argv[4], sys.argv[2], sys.argv[1])))
-                processes = start_bbt(
-                    config, own_team, "real", Path(tmp) / f"{own_team}_process_logs",
-                    tree_file=root / "trees/main.xml", executables=executables)
-                log_dir = Path(tmp) / f"{own_team}_process_logs"
-                assert {path.name for path in log_dir.glob("*.log")} == {
-                    f"{name}.log" for name in processes}
-                return processes["bbt_decide_node"]
-            try:
-                source['field_to_map']['enabled'] = False
-                source['require_map_alignment'] = True
-                config.write_text(yaml.safe_dump(source))
-                proc = start()
-                pump(.7)
-                failed = failed_process(processes)
-                if failed is not None:
-                    log.seek(0)
-                    raise AssertionError(f'node failed during calibration: {failed}\n' + read_process_logs(processes))
-                if goals:
-                    log.seek(0)
-                    raise AssertionError(f'uncalibrated real configuration emitted goals: '
-                                         f'{[(g.pose.position.x, g.pose.position.y) for g in goals]}\n' + read_process_logs(processes))
-                stop_bbt(processes); processes = {}; proc = None
-                source['field_to_map']['enabled'] = True
-                config.write_text(yaml.safe_dump(source))
-                proc = start()
-                for _ in range(30):
-                    pump(.1)
-                    ready = goals and traces and traces[-1].get('own_team') == own_team and traces[-1].get('match_running')
-                    if ready or failed_process(processes) is not None:
-                        break
-                if failed_process(processes) is not None:
-                    log.seek(0)
-                    raise AssertionError(read_process_logs(processes))
-                if not goals:
-                    log.seek(0)
-                    raise AssertionError('manually configured team must navigate without referee identity\n' + read_process_logs(processes))
-                assert abs(goals[-1].pose.position.x - expected[0]) < 1e-6
-                assert abs(goals[-1].pose.position.y - expected[1]) < 1e-6
-                assert traces and traces[-1]['source'] == 'fallback' and traces[-1]['own_team'] == own_team
-                assert traces[-1]['match_running']
-                for _ in range(30):
-                    if referee_intents and aim_intents and attack_commands:
-                        break
-                    pump(.1)
-                assert referee_intents, 'decision did not emit purchase intent'
-                if not purchase_commands:
-                    # The first D intent may race A's first referee-summary update.
-                    # Inject one valid post-ready intent to test A routing/ownership
-                    # without turning startup ordering into purchase semantics.
-                    intentpub.publish(RefereeIntent(
-                        request_id=9000 if own_team == 'red' else 9001,
-                        operation=RefereeIntent.AMMO, amount=100))
-                    for _ in range(20):
-                        if purchase_commands:
-                            break
-                        pump(.1)
-                assert purchase_commands, 'A did not emit SentryCommand'
-                assert aim_intents, 'B did not emit attack intent'
-                assert attack_commands, 'C did not emit legacy attack command'
-                assert [0, 0, 1, 1] in attack_commands
-                def wait_publishers(topic, expected):
-                    owners = set()
-                    for _ in range(20):
-                        owners = {item.node_name for item in node.get_publishers_info_by_topic(topic)}
-                        if owners == expected:
-                            return
-                        pump(.1)
-                    raise AssertionError(f'{topic} publishers {owners}, expected {expected}')
+def make_summary():
+    s = RefereeSummary()
+    s.referee_alive = True
+    s.game_progress = 4
+    s.remain_hp = 400
+    s.max_hp = 400
+    s.exchanged_bullet_num = 100
+    s.exchanged_bullet_times = 1
+    s.exchanged_blood_times = 0
+    s.current_state = 3
+    s.posture_strengthened = False
+    s.out_of_combat = True
+    s.can_remote_ammo = True
+    s.team_allowance_left = 500
+    s.bullet_17_remain = 200
+    s.remaining_gold_coin = 300
+    s.outpost_r_hp = 1500
+    s.outpost_b_hp = 1500
+    s.outpost_r_control = 0
+    s.outpost_b_control = 0
+    s.injury_total_damage = 0
+    return s
 
-                wait_publishers('/referee/sentry_command', {'bbt_referee_executor'})
-                wait_publishers('/sentry/attack_cmd', {'bbt_aim_executor'})
-                assert parameter_client.wait_for_services(timeout_sec=1.)
-                change = parameter_client.set_parameters([
-                    Parameter('own_team', value='blue' if own_team == 'red' else 'red')])
-                pump(.1)
-                assert change.done() and not change.result().results[0].successful, 'own_team is fixed until restart'
-                count = len(goals)
-                for reported_id in ((107 if own_team == 'red' else 7), 0, (7 if own_team == 'red' else 107)):
-                    pump(.2)
-                    assert len(goals) == count, 'referee ID must not override or veto the manual team'
-                reported_id = None
-                pump(.2)
-                assert len(goals) == count
-                sourcepub.publish(String(data='sim'))
-                pump(.2)
-                count = len(goals)
-                pump(.3)
-                assert len(goals) == count, 'later summaries must not clear the source guard'
-            finally:
-                stop_bbt(processes)
-                processes = {}
-                proc = None
-node.destroy_node()
-rclpy.shutdown()
-print('PASS: four-process stack, immutable red/blue, A/C output ownership, calibration gate and source guard')
+
+def main():
+    d_bin, b_bin, a_bin, c_bin = sys.argv[1:5]
+
+    # 1. 启动参数校验：缺 map_type / 缺 enable_tunnel / 非法 own_team 必须拒绝启动
+    for bin_path, bad_args in (
+        (d_bin, ["-p", "enable_tunnel:=true"]),
+        (d_bin, ["-p", "map_type:=UC"]),
+        (d_bin, ["-p", "map_type:=INVALID", "-p", "enable_tunnel:=true"]),
+        (b_bin, ["-p", "map_type:=UC"]),
+        (a_bin, ["-p", "own_team:=green"]),
+    ):
+        res = subprocess.run([bin_path, "--ros-args"] + bad_args,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=3, text=True)
+        assert res.returncode != 0, f"expected failure for {bin_path} {bad_args}, got 0"
+
+    rclpy.init()
+    node = rclpy.create_node("bbt_node_integration_test")
+    executor = MultiThreadedExecutor(num_threads=4)
+    executor.add_node(node)
+    spin_thread = threading.Thread(target=executor.spin, daemon=True)
+    spin_thread.start()
+    cbg = ReentrantCallbackGroup()
+
+    aim_qos = QoSProfile(
+        depth=10,
+        reliability=ReliabilityPolicy.RELIABLE,
+        durability=DurabilityPolicy.VOLATILE,
+    )
+
+    to_pose_goals = []
+    through_poses_goals = []
+    aim_commands = []
+    ref_intents = []
+    ref_txs = []
+    phases = []
+    sentry_poses = []
+    chassis_mode_cmds = []
+    fold_cmds = []
+
+    node.create_subscription(AimCommand, "/aim_executor/command", aim_commands.append, aim_qos)
+    node.create_subscription(RefereeIntent, "/referee/intent", ref_intents.append, 20)
+    node.create_subscription(SentryCommand, "/ref_tx", ref_txs.append, 20)
+    node.create_subscription(UInt8, "/navigation_executor/phase", lambda m: phases.append(m.data), 20)
+    node.create_subscription(Odometry, "/sentry_pose", sentry_poses.append, 20)
+    node.create_subscription(UInt8, "/chassis_mode_cmd", lambda m: chassis_mode_cmds.append(m.data), 20)
+    node.create_subscription(UInt8, "/fold_cmd", lambda m: fold_cmds.append(m.data), 20)
+
+    to_pose_lock = threading.Lock()
+    gate_first_goal = threading.Event()
+    gate_first_goal.set()  # 默认不阻塞
+    block_next_to_pose = False
+
+    def exec_to_pose(goal_handle):
+        nonlocal block_next_to_pose
+        p = goal_handle.request.pose.pose.position
+        wait_event = None
+        with to_pose_lock:
+            to_pose_goals.append((p.x, p.y))
+            if block_next_to_pose:
+                block_next_to_pose = False
+                wait_event = gate_first_goal
+        if wait_event is not None:
+            while not wait_event.is_set() and not goal_handle.is_cancel_requested:
+                time.sleep(0.02)
+            if goal_handle.is_cancel_requested:
+                goal_handle.canceled()
+                return NavigateToPose.Result()
+        goal_handle.succeed()
+        return NavigateToPose.Result()
+
+    def exec_through_poses(goal_handle):
+        through_poses_goals.append([(ps.pose.position.x, ps.pose.position.y)
+                                    for ps in goal_handle.request.poses])
+        goal_handle.succeed()
+        return NavigateThroughPoses.Result()
+
+    ActionServer(
+        node,
+        NavigateToPose,
+        "/navigate_to_pose",
+        exec_to_pose,
+        cancel_callback=lambda _: CancelResponse.ACCEPT,
+        callback_group=cbg,
+    )
+    ActionServer(
+        node,
+        NavigateThroughPoses,
+        "/navigate_through_poses",
+        exec_through_poses,
+        callback_group=cbg,
+    )
+
+    summary_pub = node.create_publisher(RefereeSummary, "/referee/summary", 1)
+    odom_pub = node.create_publisher(Odometry, "/odom", 10)
+    chassis_mode_pub = node.create_publisher(UInt8, "/chassis_mode", 10)
+    fold_state_pub = node.create_publisher(UInt8, "/fold_state", 10)
+    aim_receipt_pub = node.create_publisher(AimReceipt, "/aim_executor/receipt", aim_qos)
+
+    def make_odom(x, y):
+        odom = Odometry()
+        odom.header.frame_id = "map"
+        odom.pose.pose.position.x = x
+        odom.pose.pose.position.y = y
+        odom.pose.pose.orientation.w = 1.0
+        return odom
+
+    # ---- 测试 1：UC 不过洞表全链路（远程买弹 + 回家本地补弹 + 前哨争夺 + 120 伤转自由开火） ----
+    procs = []
+    try:
+        with tempfile.TemporaryDirectory(prefix="bbt-integ-") as tmp:
+            common = ["--ros-args", "-p", "map_type:=UC", "-p", "enable_tunnel:=false"]
+            procs.append(subprocess.Popen([a_bin, "--ros-args", "-p", "own_team:=red"],
+                                          stdout=open(Path(tmp) / "a.log", "w"), stderr=subprocess.STDOUT))
+            procs.append(subprocess.Popen([c_bin],
+                                          stdout=open(Path(tmp) / "c.log", "w"), stderr=subprocess.STDOUT))
+            procs.append(subprocess.Popen([b_bin] + common,
+                                          stdout=open(Path(tmp) / "b.log", "w"), stderr=subprocess.STDOUT))
+            procs.append(subprocess.Popen([d_bin] + common,
+                                          stdout=open(Path(tmp) / "d.log", "w"), stderr=subprocess.STDOUT))
+
+            # 等待节点与测试端完成 DDS 发现，避免首条单次发布的 /referee/intent 漏收
+            phases.clear()
+            spin_until(
+                lambda: (
+                    summary_pub.get_subscription_count() >= 1
+                    and odom_pub.get_subscription_count() >= 1
+                    and node.count_publishers("/referee/intent") >= 1
+                    and node.count_publishers("/ref_tx") >= 1
+                    and node.count_publishers("/aim_executor/command") >= 1
+                    and len(phases) >= 1
+                ),
+                timeout=5.0,
+                description="test1 DDS discovery",
+            )
+
+            # 弹量 20 (<30 触发远程买弹 + 回家 100)
+            summary = make_summary()
+            summary.bullet_17_remain = 20
+            odom = make_odom(7.0, 4.0)
+
+            def pump_low_ammo():
+                summary_pub.publish(summary)
+                odom_pub.publish(odom)
+                fold_state_pub.publish(UInt8(data=4))
+                chassis_mode_pub.publish(UInt8(data=2))
+
+            spin_until(
+                lambda: (
+                    any(abs(x - 2.61) < 1e-2 and abs(y - 1.52) < 1e-2 for x, y in list(to_pose_goals))
+                    and any(i.operation == RefereeIntent.REMOTE_AMMO for i in list(ref_intents))
+                    and any(tx.remote_buy_bullet_times == 2 for tx in list(ref_txs))
+                    and any(c.fire and c.free_fire for c in list(aim_commands))
+                    and len(sentry_poses) >= 1
+                    and sentry_poses[-1].header.frame_id == "decision"
+                    and len(phases) >= 1
+                ),
+                timeout=8.0,
+                step_fn=pump_low_ammo,
+                description="remote ammo + home nav + free fire",
+            )
+            assert not through_poses_goals, "enable_tunnel=false must never call NavigateThroughPoses"
+
+            # 到 home 后仍在补给点且弹量 20 < 150 -> 触发 LOCAL_AMMO 补足 130 发
+            summary.exchanged_bullet_times = 2
+            spin_until(
+                lambda: any(
+                    i.operation == RefereeIntent.LOCAL_AMMO and i.ammo_amount == 130
+                    for i in list(ref_intents)
+                ),
+                timeout=4.0,
+                step_fn=pump_low_ammo,
+                description="LOCAL_AMMO at home",
+            )
+
+            # 恢复血弹解除锁存，对方前哨变为未控制 (ctrl=2) -> 去 outpost(308: 10.12, 11.76) -> 到点后打对方前哨 (2,1,true,false)
+            summary.bullet_17_remain = 200
+            summary.outpost_b_control = 2
+            to_pose_goals.clear()
+            spin_until(
+                lambda: any(
+                    c.target_type == 2 and c.target_id == 1 and c.fire and not c.free_fire
+                    for c in list(aim_commands)
+                ),
+                timeout=6.0,
+                step_fn=pump_low_ammo,
+                description="outpost arrival targeted aim command",
+            )
+            assert any(abs(x - 10.12) < 1e-2 and abs(y - 11.76) < 1e-2 for x, y in list(to_pose_goals))
+
+            # 累计受伤增加 120 -> 切换为自由开火 (0,0,true,true)
+            summary.injury_total_damage = 120
+            aim_commands.clear()
+            spin_until(
+                lambda: any(
+                    c.target_type == 0 and c.target_id == 0 and c.fire and c.free_fire
+                    for c in list(aim_commands)
+                ),
+                timeout=3.0,
+                step_fn=pump_low_ammo,
+                description="retaliation free fire after +120 damage",
+            )
+            # 验证 C receipt
+            last_req_id = aim_commands[-1].request_id
+            aim_receipt_pub.publish(AimReceipt(request_id=last_req_id))
+    finally:
+        for p in procs:
+            stop_proc(p)
+
+    # ---- 测试 2：UC 过洞表真实电控反馈联动（phase=2 期间抑制开火） ----
+    to_pose_goals.clear()
+    through_poses_goals.clear()
+    aim_commands.clear()
+    chassis_mode_cmds.clear()
+    fold_cmds.clear()
+
+    procs = []
+    try:
+        with tempfile.TemporaryDirectory(prefix="bbt-integ-tunnel-") as tmp:
+            common = ["--ros-args", "-p", "map_type:=UC", "-p", "enable_tunnel:=true"]
+            procs.append(subprocess.Popen([a_bin, "--ros-args", "-p", "own_team:=red"],
+                                          stdout=open(Path(tmp) / "a.log", "w"), stderr=subprocess.STDOUT))
+            procs.append(subprocess.Popen([c_bin],
+                                          stdout=open(Path(tmp) / "c.log", "w"), stderr=subprocess.STDOUT))
+            procs.append(subprocess.Popen([b_bin] + common,
+                                          stdout=open(Path(tmp) / "b.log", "w"), stderr=subprocess.STDOUT))
+            procs.append(subprocess.Popen([d_bin] + common,
+                                          stdout=open(Path(tmp) / "d.log", "w"), stderr=subprocess.STDOUT))
+
+            # 车在 own_low (3.0, 3.0)，对方前哨需要争夺 -> 目标 114 (mid)，必须经 own_road_tunnel 过洞
+            summary = make_summary()
+            summary.outpost_b_control = 2
+            odom = make_odom(3.0, 3.0)
+            cur_mode = 2
+            cur_fold = 4
+
+            def pump_tunnel():
+                summary_pub.publish(summary)
+                odom_pub.publish(odom)
+                chassis_mode_pub.publish(UInt8(data=cur_mode))
+                fold_state_pub.publish(UInt8(data=cur_fold))
+
+            # 等待 B 发 FOLLOW(3) 请求
+            spin_until(lambda: 3 in list(chassis_mode_cmds), 6.0, pump_tunnel, "tunnel FOLLOW cmd")
+            cur_mode = 3
+
+            # 等待 B 发折叠(1) 请求，且期间 phase==2 导致 D 抑制开火 (0,0,false,false)
+            spin_until(
+                lambda: 1 in list(fold_cmds) and any((not c.fire) and (not c.free_fire) for c in list(aim_commands)),
+                4.0,
+                pump_tunnel,
+                "tunnel FOLD cmd and hold fire",
+            )
+            cur_fold = 2
+
+            # 等待 NavigateThroughPoses 调用
+            spin_until(lambda: len(through_poses_goals) >= 1, 4.0, pump_tunnel, "NavigateThroughPoses")
+            assert len(through_poses_goals[0]) == 2
+
+            # 等待展开(2) 与恢复 ROTOR(2)
+            spin_until(lambda: 2 in list(fold_cmds), 4.0, pump_tunnel, "tunnel UNFOLD cmd")
+            cur_fold = 4
+            spin_until(lambda: len(chassis_mode_cmds) >= 2 and chassis_mode_cmds[-1] == 2,
+                       4.0, pump_tunnel, "tunnel ROTOR restore cmd")
+            cur_mode = 2
+            # 此时已在 mid，下一步会导航到 114 (13.65, 11.15) 并切为打对方前哨
+            odom = make_odom(9.32, 1.0)
+            spin_until(
+                lambda: any(abs(x - 13.65) < 1e-2 and abs(y - 11.15) < 1e-2 for x, y in list(to_pose_goals))
+                and any(c.target_type == 2 and c.target_id == 1 and c.fire and not c.free_fire for c in list(aim_commands)),
+                6.0,
+                pump_tunnel,
+                "post-tunnel navigation to outpost 114",
+            )
+    finally:
+        for p in procs:
+            stop_proc(p)
+
+    # ---- 测试 3：非瞬时 Nav2 执行中换目标，旧 Goal Canceled 不能误杀新 Goal Succeeded ----
+    to_pose_goals.clear()
+    aim_commands.clear()
+    gate_first_goal.clear()
+    with to_pose_lock:
+        block_next_to_pose = True
+
+    procs = []
+    try:
+        with tempfile.TemporaryDirectory(prefix="bbt-integ-replace-") as tmp:
+            common = ["--ros-args", "-p", "map_type:=UC", "-p", "enable_tunnel:=false"]
+            procs.append(subprocess.Popen([a_bin, "--ros-args", "-p", "own_team:=red"],
+                                          stdout=open(Path(tmp) / "a.log", "w"), stderr=subprocess.STDOUT))
+            procs.append(subprocess.Popen([c_bin],
+                                          stdout=open(Path(tmp) / "c.log", "w"), stderr=subprocess.STDOUT))
+            procs.append(subprocess.Popen([b_bin] + common,
+                                          stdout=open(Path(tmp) / "b.log", "w"), stderr=subprocess.STDOUT))
+            procs.append(subprocess.Popen([d_bin] + common,
+                                          stdout=open(Path(tmp) / "d.log", "w"), stderr=subprocess.STDOUT))
+
+            summary = make_summary()
+            odom = make_odom(9.5, 10.8)  # 靠近巡逻点 301
+
+            def pump_replace():
+                summary_pub.publish(summary)
+                odom_pub.publish(odom)
+                fold_state_pub.publish(UInt8(data=4))
+                chassis_mode_pub.publish(UInt8(data=2))
+
+            # 等 B 把巡逻点 301 发给阻塞中的 Nav2
+            spin_until(
+                lambda: any(abs(x - 9.51) < 1e-2 and abs(y - 10.81) < 1e-2 for x, y in list(to_pose_goals)),
+                10.0,
+                pump_replace,
+                "initial blocked patrol goal 301",
+            )
+
+            # 保持 301 仍未到达，等待满足 2s 最短保持后再切到 outpost(308: 10.12, 11.76)
+            t_wait = time.monotonic() + 2.2
+            while time.monotonic() < t_wait:
+                pump_replace()
+                time.sleep(0.05)
+
+            summary.outpost_b_control = 2
+            aim_commands.clear()
+            spin_until(
+                lambda: any(
+                    c.target_type == 2 and c.target_id == 1 and c.fire and not c.free_fire
+                    for c in list(aim_commands)
+                ),
+                10.0,
+                pump_replace,
+                "new goal 308 SUCCEEDED after replacing active goal 301",
+            )
+            assert any(abs(x - 10.12) < 1e-2 and abs(y - 11.76) < 1e-2 for x, y in list(to_pose_goals))
+    finally:
+        gate_first_goal.set()
+        for p in procs:
+            stop_proc(p)
+        executor.shutdown()
+        node.destroy_node()
+        rclpy.shutdown()
+
+    print("PASS: full 4-node integration test (non-tunnel, tunnel, and mid-flight replacement)")
+
+
+if __name__ == "__main__":
+    main()

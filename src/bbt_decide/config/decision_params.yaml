@@ -1,0 +1,20 @@
+# BBT 决策 D 业务阈值配置（docs/decision-logic.md 第 2 节、docs/refactor-plan.md 第 3.4 节）
+# 不含地图名、点 ID 或坐标；地图差异统一由 config/maps.yaml 的开关和点表决定。
+
+hp_low_ratio: 0.30              # 血量比例低于此值触发回家锁存
+hp_high_ratio: 0.60             # 血量比例达到此值才允许解除回家锁存
+
+ammo_low: 50                    # 监控弹量时，已知弹量低于此值触发回家锁存
+ammo_high: 150                  # 监控弹量时，解除回家锁存与增益点本地换弹补足目标
+
+remote_ammo_threshold: 30       # 路上远程换弹：已知弹量低于此值
+remote_ammo_min_gold: 200       # 路上远程换弹：最低金币要求
+buy_cooldown_sec: 10.0          # 远程换弹默认尝试间隔（秒）
+local_ammo_cooldown_sec: 2.0    # 增益点本地换弹重试间隔（秒）
+home_free_ammo_wait_sec: 1.0    # 到达 home 后等待补给区免费领弹结算的时长（秒）
+
+outpost_retaliation_damage: 120 # 到达 retake/outpost 后累计受伤达到此值切回自由开火
+
+patrol_dwell_sec: 15.0          # 巡逻点生效满此时长后切换下一个点（秒）
+debounce_frames: 3              # 换点防抖：新候选连续一致帧数
+debounce_min_hold_sec: 2.0      # 换点防抖：当前未到达目标的最短保持时长（秒）

@@ -1,5 +1,9 @@
+import os
+import yaml
+
+from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, RegisterEventHandler, Shutdown
+from launch.actions import DeclareLaunchArgument, OpaqueFunction, RegisterEventHandler, Shutdown
 from launch.event_handlers import OnProcessExit
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
@@ -7,65 +11,97 @@ from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
-    config_file = LaunchConfiguration("config_file")
+    map_type = LaunchConfiguration("map_type")
+    enable_tunnel = LaunchConfiguration("enable_tunnel")
     own_team = LaunchConfiguration("own_team")
-    data_source = LaunchConfiguration("data_source")
-    tree_file = LaunchConfiguration("tree_file")
-    referee_protocol = LaunchConfiguration("referee_protocol")
+    maps_file = LaunchConfiguration("maps_file")
+    params_file = LaunchConfiguration("params_file")
+    nav_to_pose_action = LaunchConfiguration("nav_to_pose_action")
     nav_through_poses_action = LaunchConfiguration("nav_through_poses_action")
-    attack_cmd_hz = LaunchConfiguration("attack_cmd_hz")
-    require_match = LaunchConfiguration("require_match")
-    summary_stale_ms = LaunchConfiguration("summary_stale_ms")
-    common_parameters = [
-        {"config_file": config_file},
-        {"own_team": own_team},
-        {"data_source": data_source},
-        {"referee_protocol": referee_protocol},
+
+    map_parameters = [
+        {"map_type": map_type},
+        {"enable_tunnel": ParameterValue(enable_tunnel, value_type=bool)},
+        {"maps_file": maps_file},
     ]
-    referee = Node(
-        package="bbt_decide", executable="referee_executor_node",
-        name="bbt_referee_executor", output="screen",
-        parameters=[{"own_team": own_team}, {"data_source": data_source}],
-    )
-    aim = Node(
-        package="bbt_decide", executable="aim_executor_node",
-        name="bbt_aim_executor", output="screen",
-        parameters=[
-            {"data_source": data_source},
-            {"attack_cmd_hz": ParameterValue(attack_cmd_hz, value_type=float)},
-            {"require_match": ParameterValue(require_match, value_type=bool)},
-            {"summary_stale_ms": ParameterValue(summary_stale_ms, value_type=float)},
-        ],
-    )
-    navigation = Node(
-        package="bbt_decide", executable="navigation_executor_node",
-        name="bbt_navigation_executor", output="screen",
-        parameters=common_parameters + [{"nav_through_poses_action": nav_through_poses_action}],
-    )
-    decision = Node(
-        package="bbt_decide", executable="bbt_decide_node",
-        name="bbt_decide", output="screen",
-        parameters=common_parameters + [{"tree_file": tree_file}],
-    )
+
     def shutdown_on_exit(node):
         def stop_stack(event, context):
             return [Shutdown(reason=f"{node.node_executable} exited with code {event.returncode}")]
+
         return RegisterEventHandler(OnProcessExit(target_action=node, on_exit=stop_stack))
-    return LaunchDescription([
-        DeclareLaunchArgument("config_file", description="decision.yaml path (required)"),
-        DeclareLaunchArgument("own_team", description="red or blue (required)"),
-        DeclareLaunchArgument("data_source", default_value="real", description="real or sim"),
-        DeclareLaunchArgument("tree_file", default_value="", description="optional decision tree override"),
-        DeclareLaunchArgument("referee_protocol", default_value="2027", description="2027 or legacy"),
-        DeclareLaunchArgument("nav_through_poses_action", default_value="/navigate_through_poses",
-                              description="Nav2 NavigateThroughPoses action name"),
-        DeclareLaunchArgument("attack_cmd_hz", default_value="20.0",
-                              description="C autonomous /sentry/attack_cmd rate in Hz"),
-        DeclareLaunchArgument("require_match", default_value="true",
-                              description="C fires only while referee game_progress is 4"),
-        DeclareLaunchArgument("summary_stale_ms", default_value="2000.0",
-                              description="C stops fire when referee summary is older than this"),
-        referee, aim, navigation, decision,
-        shutdown_on_exit(referee), shutdown_on_exit(aim),
-        shutdown_on_exit(navigation), shutdown_on_exit(decision),
-    ])
+
+    def launch_referee(context):
+        selected_map = map_type.perform(context)
+        maps_path = maps_file.perform(context)
+        if not maps_path:
+            maps_path = os.path.join(get_package_share_directory("bbt_decide"), "config", "maps.yaml")
+        with open(maps_path, "r", encoding="utf-8") as f:
+            data = yaml.safe_load(f) or {}
+        maps = data.get("maps")
+        if not isinstance(maps, dict) or selected_map not in maps:
+            raise RuntimeError(f"maps.yaml 中找不到地图 {selected_map!r}")
+        cal = maps[selected_map].get("calibration")
+        if not isinstance(cal, dict) or "enable_red_blue_calibration" not in cal:
+            raise RuntimeError(f"地图 {selected_map!r} 缺少 calibration.enable_red_blue_calibration")
+        rb_cal = cal["enable_red_blue_calibration"]
+        if not isinstance(rb_cal, bool):
+            raise RuntimeError(f"地图 {selected_map!r} 的 enable_red_blue_calibration 必须是布尔值")
+
+        referee = Node(
+            package="bbt_decide",
+            executable="referee_executor_node",
+            name="bbt_referee_executor",
+            output="screen",
+            parameters=[
+                {"own_team": own_team},
+                {"enable_red_blue_calibration": rb_cal},
+            ],
+        )
+        return [referee, shutdown_on_exit(referee)]
+
+    aim = Node(
+        package="bbt_decide",
+        executable="aim_executor_node",
+        name="bbt_aim_executor",
+        output="screen",
+    )
+    navigation = Node(
+        package="bbt_decide",
+        executable="navigation_executor_node",
+        name="bbt_navigation_executor",
+        output="screen",
+        parameters=map_parameters
+        + [
+            {"nav_to_pose_action": nav_to_pose_action},
+            {"nav_through_poses_action": nav_through_poses_action},
+        ],
+    )
+    decision = Node(
+        package="bbt_decide",
+        executable="bbt_decide_node",
+        name="bbt_decide",
+        output="screen",
+        parameters=map_parameters + [{"params_file": params_file}],
+    )
+
+    return LaunchDescription(
+        [
+            DeclareLaunchArgument("map_type", description="UC | UL | unofficial_mystery (required)"),
+            DeclareLaunchArgument("enable_tunnel", description="true | false (required)"),
+            DeclareLaunchArgument("own_team", description="red or blue (required)"),
+            DeclareLaunchArgument("maps_file", default_value="", description="optional maps.yaml override"),
+            DeclareLaunchArgument("params_file", default_value="", description="optional decision_params.yaml override"),
+            DeclareLaunchArgument("nav_to_pose_action", default_value="/navigate_to_pose",
+                                  description="Nav2 NavigateToPose action name"),
+            DeclareLaunchArgument("nav_through_poses_action", default_value="/navigate_through_poses",
+                                  description="Nav2 NavigateThroughPoses action name"),
+            OpaqueFunction(function=launch_referee),
+            aim,
+            navigation,
+            decision,
+            shutdown_on_exit(aim),
+            shutdown_on_exit(navigation),
+            shutdown_on_exit(decision),
+        ]
+    )
