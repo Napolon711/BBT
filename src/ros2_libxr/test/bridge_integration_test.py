@@ -274,7 +274,8 @@ def main():
 
     proc = subprocess.Popen(
         [str(exe), '--ros-args', '-p', f'port:={os.ttyname(slave)}'],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        env=os.environ.copy())
 
     def spin(seconds):
         end = time.monotonic() + seconds
@@ -286,7 +287,12 @@ def main():
                 pass
 
     try:
-        spin(0.5)
+        # Wait for bridge to start and DDS discovery
+        start_time = time.monotonic()
+        while time.monotonic() - start_time < 5.0:
+            spin(0.5)
+            if summaries:
+                break
         assert proc.poll() is None, 'bridge died'
 
         payload, expected = build_pack()
@@ -319,7 +325,7 @@ def main():
         payload, expected = build_pack(overrides)
         previous = len(summaries)
         os.write(master, encode('sentry_ref', payload))
-        spin(0.3)
+        spin(1.5)
         assert len(summaries) == previous + 1
         assert_summary(summaries[-1], expected)
 
@@ -327,20 +333,20 @@ def main():
         previous = len(summaries)
         for invalid in (bytes(302), bytes(335), payload[:-1], payload + b'\x00'):
             os.write(master, encode('sentry_ref', invalid))
-        spin(0.3)
+        spin(1.5)
         assert len(summaries) == previous, 'invalid sentry_ref length accepted'
         # No event is an explicit snapshot value, not an instruction to keep the last event.
         payload, expected = build_pack({
             'latest_event_id': 0, 'latest_event_param_1': 0, 'latest_event_param_2': 0})
         os.write(master, encode('sentry_ref', payload))
-        spin(0.3)
+        spin(1.5)
         assert len(summaries) == previous + 1
         assert_summary(summaries[-1], expected)
 
         assert folds and folds[-1].data == 3, 'no /fold_state'
         previous_folds = len(folds)
         os.write(master, encode('fold_state', bytes([5])))
-        spin(0.2)
+        spin(1.0)
         assert len(folds) == previous_folds, 'invalid fold_state=5 accepted'
 
         # NaN 坐标应原样透传至 /referee/summary
@@ -351,7 +357,7 @@ def main():
         })
         previous = len(summaries)
         os.write(master, encode('sentry_ref', payload))
-        spin(0.3)
+        spin(1.5)
         assert len(summaries) == previous + 1
         assert_summary(summaries[-1], expected)
 
@@ -375,7 +381,7 @@ def main():
                                              remote_buy_bullet_times=302,
                                              remote_buy_hp_times=515,
                                              state=bad_state))
-            spin(0.3)
+            spin(1.5)
             got = {crc: payload for crc, payload in parser.frames}
             assert got.get(topic_crc('sentry_buy_bullet_num')) == struct.pack('<H', 120)
             assert got.get(topic_crc('sentry_remote_buy_bullet_times')) == struct.pack('<H', 302)
@@ -385,12 +391,12 @@ def main():
         # fold_cmd 合法值下发、非法值拦截
         parser.frames.clear()
         fold_cmd_pub.publish(UInt8(data=1))
-        spin(0.3)
+        spin(1.5)
         assert parser.frames and parser.frames[0][0] == topic_crc('fold_cmd')
         assert parser.frames[0][1] == bytes([1])
         parser.frames.clear()
         fold_cmd_pub.publish(UInt8(data=3))
-        spin(0.3)
+        spin(1.5)
         assert not parser.frames, 'fold_cmd=3 must be rejected'
 
         # 模式双向同名LibXR话题，ROS命令与实际反馈各自独立。
@@ -409,7 +415,7 @@ def main():
         os.write(master, encode('chassis_mode', bytes([4])))
         os.write(master, encode('chassis_mode', b''))
         os.write(master, encode('chassis_mode', bytes([2, 3])))
-        spin(0.2)
+        spin(1.0)
         assert not parser.frames and len(modes) == previous
 
         print('PASS: bridge pure mapping (sentry_ref/fold_state/chassis_mode downlink, '
