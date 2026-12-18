@@ -1,0 +1,265 @@
+# RMUC 2027 Region partition in referee_field coordinates.
+# Apply coverage_layers in ascending order; later matching layers override earlier ones.
+# The red half is mirrored to blue by p -> (28-x, 15-y).
+# 2026-11-30 owner-approved revision (rules unchanged, the blue side is still the exact mirror):
+#  - Bottom-left: the block west of x=6.344 (field edge up to the slanted top, including the former
+#    "cell 3" sliver) is own_low; it was cut out of the central polygon on BOTH sides at once, because
+#    every layer is tested as-is and mirrored and the central polygon spells out both halves. The strip east of x=6.344
+#    along the field edge up to own_road_tunnel stays mid.
+#  - The highland half of own_far_tunnel (x<=14, y>=13.86) joined own_high (layer 5).
+schema: rmuc2027-region-partition/v1
+name: RMUC 2027 connected regions
+frame: referee_field
+units: m
+field:
+  width: 28.0
+  height: 15.0
+  bbox:
+  - 0.0
+  - 0.0
+  - 28.0
+  - 15.0
+  center:
+  - 14.0
+  - 7.5
+symmetry:
+  transform: p -> (28-x, 15-y)
+  label_map:
+    own_low: enemy_low
+    own_high: enemy_high
+    mid: mid
+classification:
+  coverage: complete
+  precedence: last_matching_layer_wins
+  half_source: red
+  mirror_to_blue: true
+regions:
+- id: 0
+  name: own_low
+  display: 我方低区
+  color: '#E87568'
+- id: 1
+  name: own_high
+  display: 我方高地侧
+  color: '#E8B24D'
+- id: 2
+  name: mid
+  display: 中央区
+  color: '#4CA984'
+- id: 3
+  name: enemy_low
+  display: 敌方低区
+  color: '#568BCB'
+- id: 4
+  name: enemy_high
+  display: 敌方高地侧
+  color: '#9A7AC8'
+coverage_layers:
+- order: 0
+  source_half: red
+  region: own_low
+  source: base red half
+  polygons:
+  - - - 0.0
+      - 0.0
+    - - 14.0
+      - 0.0
+    - - 14.0
+      - 15.0
+    - - 0.0
+      - 15.0
+  mirror_region: enemy_low
+- order: 1
+  source_half: red
+  region: mid
+  source: BBT central/access cell 1
+  polygons:
+  - - - 13.276089
+      - 1.125
+    - - 12.57
+      - 1.125
+    - - 12.57
+      - 0.0
+    - - 6.344
+      - 0.0
+    - - 6.344
+      - 2.09
+    - - 8.82
+      - 2.09
+    - - 8.82
+      - 2.83641
+    - - 9.82
+      - 2.83641
+    - - 9.82
+      - 2.35298
+    - - 10.0174
+      - 2.649
+    - - 10.455
+      - 3.305
+    - - 10.455
+      - 4.007
+    - - 9.99
+      - 5.071
+    - - 9.182
+      - 6.92
+    - - 9.182
+      - 8.369
+    - - 9.99
+      - 9.5271
+    - - 11.9602
+      - 12.351
+    - - 12.3474
+      - 12.906
+    - - 18.18
+      - 12.906
+    - - 18.18
+      - 12.91
+    - - 14.723911
+      - 12.91
+    - - 14.723911
+      - 12.92
+    - - 13.695
+      - 12.92
+    - - 13.695
+      - 13.875
+    - - 14.723911
+      - 13.875
+    - - 15.43
+      - 13.875
+    - - 15.43
+      - 15.0
+    - - 21.656
+      - 15.0
+    - - 21.656
+      - 12.91
+    - - 19.18
+      - 12.91
+    - - 19.18
+      - 12.16359
+    - - 18.18
+      - 12.16359
+    - - 18.18
+      - 12.64702
+    - - 17.9826
+      - 12.351
+    - - 17.545
+      - 11.695
+    - - 17.545
+      - 10.993
+    - - 18.01
+      - 9.929
+    - - 18.818
+      - 8.08
+    - - 18.818
+      - 6.631
+    - - 18.01
+      - 5.4729
+    - - 16.0398
+      - 2.649
+    - - 15.6526
+      - 2.094
+    - - 9.82
+      - 2.094
+    - - 9.82
+      - 2.09
+    - - 13.276089
+      - 2.09
+    - - 13.276089
+      - 2.08
+    - - 14.305
+      - 2.08
+    - - 14.305
+      - 1.125
+  mirror_region: mid
+- order: 2
+  source_half: red
+  region: mid
+  source: BBT central/access cell 2
+  polygons:
+  - - - 9.82
+      - 2.09
+    - - 14.0
+      - 2.09
+    - - 14.0
+      - 2.094
+    - - 9.82
+      - 2.094
+  mirror_region: mid
+- order: 4
+  source_half: red
+  region: mid
+  source: BBT central/access cell 4
+  polygons:
+  - - - 14.0
+      - 12.906
+    - - 18.18
+      - 12.906
+    - - 18.18
+      - 12.91
+    - - 14.0
+      - 12.91
+  mirror_region: mid
+- order: 5
+  source_half: red
+  region: own_high
+  source: BBT high cell 1
+  polygons:
+  - - - 3.13
+      - 10.3978
+    - - 3.13
+      - 10.869
+    - - 3.13
+      - 15.0
+    - - 14.0
+      - 15.0
+    - - 14.0
+      - 13.86
+    - - 10.3873
+      - 13.86
+    - - 7.9612
+      - 10.3978
+  mirror_region: enemy_high
+- order: 6
+  source_half: red
+  region: own_high
+  source: Arena high-point block bounds extended to field boundary
+  polygons:
+  - - - 0.0
+      - 10.18
+    - - 3.13
+      - 10.18
+    - - 3.13
+      - 15.0
+    - - 0.0
+      - 15.0
+  mirror_region: enemy_high
+- order: 7
+  source_half: red
+  region: mid
+  source: isolated low island reassigned to mid to preserve low-region connectivity
+  polygons:
+  - - - 12.57
+      - 0.0
+    - - 14.0
+      - 0.0
+    - - 14.0
+      - 1.125
+    - - 13.276089
+      - 1.125
+    - - 12.57
+      - 1.125
+  mirror_region: mid
+- order: 8
+  source_half: red
+  region: mid
+  source: 4-10 mm central-highland seam filled as mid; no unassigned line
+  polygons:
+  - - - 9.82
+      - 2.08
+    - - 14.0
+      - 2.08
+    - - 14.0
+      - 2.094
+    - - 9.82
+      - 2.094
+  mirror_region: mid

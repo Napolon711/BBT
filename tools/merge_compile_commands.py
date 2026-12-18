@@ -25,7 +25,8 @@ ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
 
 # 只兜底 include 路径与库自身的宏；-std 不加（避免覆盖各 TU 自己的标准版本）。
-SKIP_DEFINES = re.compile(r"(ros2_libxr_EXPORTS|bbt_decide_core_EXPORTS)")
+SKIP_DEFINES = re.compile(
+    r"(ros2_libxr_EXPORTS|bbt_map_EXPORTS|bbt_decision_EXPORTS|bbt_navigation_EXPORTS)")
 
 
 def extract_flags(entries):
@@ -106,7 +107,7 @@ def main() -> int:
     n_hdr = header_entries(
         "ros2_libxr", "src/bridge_node.cpp",
         ["src/ros2_libxr/include"])
-    n_hdr += header_entries("bbt_decide", "src/planner.cpp", ["src/bbt_decide/include"])
+    n_hdr += header_entries("bbt_decide", "src/decision_engine.cpp", ["src/bbt_decide/include"])
     print(f"头文件补条目：{n_hdr} 条（沿用本包真实编译参数）")
 
     out = ROOT / "compile_commands.json"

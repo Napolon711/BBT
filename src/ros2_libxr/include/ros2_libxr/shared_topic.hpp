@@ -1,13 +1,10 @@
 // SharedTopic / SharedTopicClient 线上协议编解码（与下位机 LibXR 保持一致）
 //
-// 一帧 = 18 字节头尾 + payload：
-//   偏移 0   1B  prefix = 0x5A
-//   偏移 1   3B  payload 长度，24 位大端
-//   偏移 4   4B  crc32(话题名)，本机小端
-//   偏移 8   8B  时间戳，微秒，64 位大端（下位机开机起算）
-//   偏移 16  1B  CRC8，覆盖 [0,16)
-//   偏移 17  nB  payload（裸 packed 结构体，零序列化）
-//   偏移 17+n 1B CRC8，覆盖 [0, 17+n)
+// LibXR v1：16 字节头 + payload + 1 字节 CRC8（不兼容 legacy_wire_format）。
+//   0: 0x5A; 1..3: 长度 LE24; 4..7: topic CRC32 LE32;
+//   8..13: 时间戳微秒 LE48; 14: version=1; 15: header CRC8;
+//   16..: payload; 尾 CRC8 覆盖头和 payload。
+// 依据附件 LibXR/src/middleware/message/packet/packet.hpp。
 //
 // CRC8：多项式 0x8C（反射后的 0x31），初值 0xFF，无最终取反
 // CRC32：多项式 0xEDB88320，初值 0xFFFFFFFF，**无最终取反**（与 zlib 差一次 ^0xFFFFFFFF）
@@ -22,8 +19,9 @@ namespace ros2_libxr
 {
 
 constexpr std::uint8_t kStPrefix = 0x5A;
-constexpr std::size_t kStHeaderSize = 17;  // prefix..crc8
-constexpr std::size_t kStBaseSize = 18;    // header + 尾部 crc8
+constexpr std::uint8_t kStVersion = 0x01;
+constexpr std::size_t kStHeaderSize = 16;  // prefix..crc8
+constexpr std::size_t kStBaseSize = 17;    // header + 尾部 crc8
 
 std::uint8_t Crc8(const void * data, std::size_t len);
 std::uint32_t Crc32(const void * data, std::size_t len);
@@ -54,6 +52,7 @@ public:
 
   void set_handler(Handler handler) { handler_ = std::move(handler); }
   void push(const std::uint8_t * data, std::size_t len);
+  void reset() { len_ = 0; }
 
   std::uint64_t frames_ok() const { return frames_ok_; }
   std::uint64_t frames_bad() const { return frames_bad_; }

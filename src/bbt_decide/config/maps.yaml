@@ -1,0 +1,165 @@
+# BBT 地图资料。设计见 docs/decision-logic.md 第 4 节。
+# 三张地图，每张两张点表（过洞 / 不过洞），运行时用 map_type + enable_tunnel 选出一张。
+# 坐标：UC/UL 的点和区域多边形用官方图坐标系（UC 为红方基准 28 x 15 m），单位米。
+# 加载时对选中的地图做设计文档 4.2 节的 8 条检查，不过就不启动。
+maps:
+  UC:
+    images:                       # 地图参考图，还没放进来
+      official: null
+      field_map: null
+      mystery: null
+    calibration:
+      enable_red_blue_calibration: true      # 控制 A 是否按 UC 28x15 对场地坐标（含操作手与队友/敌方位置）做红蓝转换
+      enable_official_to_map_calibration: true
+      # 离线标定工具解出的 map -> 官方图(decision) 相似变换（与 27BT_UC 同方向）；现在没做实地标定，填的是不变换（仿真用）
+      transform: {scale: 1.0, rotation_deg: 0.0, translation: [0.0, 0.0]}
+      tunnel_center_samples: []              # 可选，离线标定工具的输入；一条记录含 tunnel、official_center_xy、field_map_center_xy
+    resources:                    # 决策只读这些开关，不按地图名分支
+      monitor_ammo: true          # 回家锁存看弹量
+      remote_ammo: true           # 远程换弹
+    enable_outpost: true          # 有前哨；前哨任务和前哨增益点补给都由它开关
+    # 前哨站本体坐标：[己方阵地前哨, 对方阵地前哨]，与点表同一坐标系（官方/决策系）；用于打前哨时的 cue.target_yaw
+    outposts: [[10.98, 3.6], [17.02, 11.4]]
+    enable_base_gain: true        # 有基地增益点
+    enable_fortress_gain: true    # 有堡垒增益点
+    # 区域：全覆盖分层判区，真源为 27BT_UC 的 rmuc2027-region-partition（2026-11-30 修订版，
+    # 已复制进 config/geometry/）。红半模板 + 镜像层，后层覆盖前层，与 27BT_UC 判区一致。
+    region_partition: geometry/rmuc2027-region-partition.yaml
+    point_tables:
+      # ---------------- 过洞表：只有洞，没有起伏，没有直接跨区，跨区必须走洞 ----------------
+      enable_tunnel_true:
+        # patrol 按书写顺序巡逻。增益点：own / enemy 只指位置，能不能用看那处阵地是不是由我方完全控制。
+        points:
+          - {id: 100, property: home, xy: [2.61, 1.52], region: own_low}   # 补给区
+          - {id: 28, property: patrol, xy: [14.73, 3.61], region: mid}   # 巡逻 1
+          - {id: 30, property: retake, xy: [13.69, 3.67], region: mid}   # 夺回己方前哨阵地
+          - {id: 40, property: patrol, xy: [15.4, 4.45], region: mid}   # 巡逻 2
+          - {id: 70, property: patrol, xy: [16.91, 7.45], region: mid}   # 巡逻 3
+          - {id: 101, property: patrol, xy: [16.99, 10.19], region: mid}   # 巡逻 4
+          - {id: 114, property: outpost, xy: [13.65, 11.15], region: mid}   # 争对方前哨阵地
+          - {id: 201, property: own_outpost_gain, xy: [11.15, 4.43], region: mid}   # 己方一侧的前哨增益点
+          - {id: 203, property: enemy_outpost_gain, xy: [16.85, 10.57], region: mid}   # 对方一侧的前哨增益点
+          - {id: 205, property: own_fortress_gain, xy: [6.571, 7.5], region: own_low}   # 己方堡垒增益点
+          - {id: 207, property: enemy_fortress_gain, xy: [21.429, 7.5], region: enemy_low}   # 对方堡垒增益点
+          - {id: 210, property: own_base_gain, xy: [3.95, 8], region: own_low}   # 己方基地增益点
+          - {id: 212, property: enemy_base_gain, xy: [24.05, 7], region: enemy_low}   # 对方基地增益点
+        # 洞：名字当 ID；对正点的编号 A01–A12 写在注释里，同 27BT-UC。入口/出口按所在区域选。
+        tunnels:
+          - id: own_road_tunnel
+            corners: [[9.82, 3.5], [8.82, 3.5], [8.82, 1], [9.82, 1]]
+            center: [9.32, 2.15]
+            align:
+              - {p: [9.32, 3.5], region: own_low}   # A01
+              - {p: [9.32, 1], region: mid}   # A02
+          - id: enemy_near_tunnel
+            corners: [[16.5, 1.92], [12.5, 1.92], [12.5, 1.16], [16.5, 1.16]]
+            center: [15.37, 1.54]
+            align:
+              - {p: [12.5, 1.54], region: mid}   # A03
+              - {p: [16.5, 1.54], region: enemy_low}   # A04
+          - id: enemy_far_tunnel
+            corners: [[15.5, 1.06], [12.5, 1.06], [12.5, 0.06], [15.5, 0.06]]
+            center: [14.02, 0.56]
+            align:
+              - {p: [12.5, 0.56], region: mid}   # A05
+              - {p: [15.5, 0.56], region: enemy_high}   # A06
+          - id: enemy_road_tunnel
+            corners: [[19.18, 14], [18.18, 14], [18.18, 11.5], [19.18, 11.5]]
+            center: [18.68, 12.85]
+            align:
+              - {p: [18.68, 11.5], region: enemy_low}   # A07
+              - {p: [18.68, 14], region: mid}   # A08
+          - id: own_near_tunnel
+            corners: [[15.5, 13.84], [11.5, 13.84], [11.5, 13.08], [15.5, 13.08]]
+            center: [12.63, 13.46]
+            align:
+              - {p: [15.5, 13.46], region: mid}   # A09
+              - {p: [11.5, 13.46], region: own_low}   # A10
+          - id: own_far_tunnel
+            corners: [[15.5, 14.94], [12.5, 14.94], [12.5, 13.94], [15.5, 13.94]]
+            center: [13.98, 14.44]
+            align:
+              - {p: [15.5, 14.44], region: mid}   # A11
+              - {p: [12.5, 14.44], region: own_high}   # A12
+        rough_crossings: []          # 过洞表没有起伏
+        direct_region_pairs: []      # UC 过洞表没有直接跨区
+
+      # ---------------- 不过洞表：没有洞；跨区走起伏或直接跨区 ----------------
+      # 点从过洞表去掉 mid 的点（留下 100、205、207、210、212），再加 2026-12-01 用户挑的 8 个点（ID 301 起暂定）。
+      enable_tunnel_false:
+        points:
+          - {id: 100, property: home, xy: [2.61, 1.52], region: own_low}   # 补给区
+          - {id: 301, property: patrol, xy: [9.51, 10.81], region: own_low}   # 巡逻 1
+          - {id: 302, property: patrol, xy: [8.56, 9.72], region: own_low}   # 巡逻 2
+          - {id: 303, property: patrol, xy: [6.27, 9.06], region: own_low}   # 巡逻 3
+          - {id: 304, property: patrol, xy: [8.48, 8.32], region: own_low}   # 巡逻 4
+          - {id: 305, property: patrol, xy: [9.17, 4.73], region: own_low}   # 巡逻 5
+          - {id: 306, property: patrol, xy: [7.23, 4.3], region: own_low}   # 巡逻 6
+          - {id: 307, property: retake, xy: [8.68, 4.16], region: own_low}   # 夺回己方前哨阵地
+          - {id: 308, property: outpost, xy: [10.12, 11.76], region: own_low}   # 争对方前哨阵地
+          - {id: 205, property: own_fortress_gain, xy: [6.571, 7.5], region: own_low}   # 己方堡垒增益点
+          - {id: 210, property: own_base_gain, xy: [3.95, 8], region: own_low}   # 己方基地增益点
+          - {id: 207, property: enemy_fortress_gain, xy: [21.429, 7.5], region: enemy_low}   # 对方堡垒增益点；保留，但不过洞到不了
+          - {id: 212, property: enemy_base_gain, xy: [24.05, 7], region: enemy_low}   # 对方基地增益点；保留，但不过洞到不了
+        tunnels: []                 # 不过洞表没有洞
+        # 起伏通道：记录格式同洞。官方有两条起伏路段，各在己方和对方公路靠围栏一侧；
+        # 两个对正点与起伏路段中心对称，各离起伏 1 米（2026-12-01 用户确认）。
+        rough_crossings:
+          - id: own_road_bumps
+            corners: [[5.21, 2.09], [7.61, 2.09], [7.61, 0.0], [5.21, 0.0]]
+            center: [6.41, 1.045]
+            align:
+              - {p: [4.21, 1.05], region: own_low}   # A01
+              - {p: [8.61, 1.05], region: mid}       # A02
+          - id: enemy_road_bumps
+            corners: [[22.79, 12.91], [20.39, 12.91], [20.39, 15.0], [22.79, 15.0]]
+            center: [21.59, 13.955]
+            align:
+              - {p: [19.39, 13.95], region: mid}          # A03
+              - {p: [23.79, 13.95], region: enemy_low}    # A04
+        direct_region_pairs:        # 不走起伏、直接导航的区域对（2026-12-01 用户确认）
+          - [own_low, own_high]
+          - [enemy_low, enemy_high]
+
+  # UL（RMUL 2027 3v3）：没有前哨、没有基地和堡垒增益点；哨兵弹量固定 750 发、不能换弹。
+  # 区域、点表、通道都还没有数据（2026-12-01 用户决定先不做），所以现在选它会通不过加载检查。
+  UL:
+    images:
+      official: null
+      field_map: null
+      mystery: null
+    calibration:
+      enable_red_blue_calibration: true
+      enable_official_to_map_calibration: true
+      transform: {scale: 1.0, rotation_deg: 0.0, translation: [0.0, 0.0]}   # 待实地标定，先填不变换
+      tunnel_center_samples: []
+    resources:
+      monitor_ammo: false         # 哨兵弹量固定 750 发，不能补；两项都显式写出，可改
+      remote_ammo: false
+    enable_outpost: false
+    enable_base_gain: false
+    enable_fortress_gain: false
+    regions: []                   # 待定
+    point_tables:
+      enable_tunnel_true: {points: [], tunnels: [], rough_crossings: [], direct_region_pairs: []}
+      enable_tunnel_false: {points: [], tunnels: [], rough_crossings: [], direct_region_pairs: []}
+
+  # 神秘地图：资源开关、基地和堡垒增益点都未知，先按关闭填；关闭两类标定。
+  unofficial_mystery:
+    images:
+      official: null
+      field_map: null
+      mystery: null              # <标出点 ID 和用途的神秘地图图像>
+    calibration:
+      enable_red_blue_calibration: false
+      enable_official_to_map_calibration: false
+    resources:                   # 未知，待定
+      monitor_ammo: false
+      remote_ammo: false
+    enable_outpost: false
+    enable_base_gain: false      # 未知，待定
+    enable_fortress_gain: false  # 未知，待定
+    regions: []                  # 待定
+    point_tables:
+      enable_tunnel_true: {points: [], tunnels: [], rough_crossings: [], direct_region_pairs: []}
+      enable_tunnel_false: {points: [], tunnels: [], rough_crossings: [], direct_region_pairs: []}

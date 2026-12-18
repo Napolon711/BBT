@@ -1,289 +1,328 @@
-// BBT 决策节点：定时器驱动行为树（trees/main.xml），本身不做决策。
-//
-// 数据通路（唯一通路，仿真与实车共用）：
-//   订阅（进）：/odom /nav_status /gimbal_fold_state /referee/summary
-//               /referee/operator_cmd（操作手指令：只消费"指点"，买类忽略）
-//   发布（出）：/goal_pose /nav_cancel /cmd_vel /move_mode /cmd_spin /gimbal_fold_cmd
-//               /sentry/buy_ammo /sentry/buy_hp /sentry/buy_revive（自动购买下单）
-//               /sentry/iface_status（1 Hz 数据流看板）
-// Arena 仿真由 tools/run_arena.py 经 PTY/ros2_libxr 发布同一套消息——
-// 换掉桥，接上实车电控/导航/裁判，决策层一行不用改。
-// 比赛外完全静默：结束沿一次性收尾（取消导航+停自旋+终止过洞），之后不发任何消息
-//（自动买也一样，比赛外不下单）；开始沿切一次底盘模式。
-//
-// 参数表：
-//   config_file — string，必填，decision.yaml 路径（区域表/点表/洞表/阈值都在里面）
-//   tree_file   — string，""，行为树 xml 路径；空 = 用包内 trees/main.xml
-//   tick_hz     — double，20.0，决策频率，[1,200]
-//   data_source — string，"real"，"sim" = 接仿真数据（只是话题表不同）；
-//                 real 模式下一旦听到 /sentry/data_source = "sim" 立即待机（硬保护）
-//   referee_protocol — string，默认 "2027"；旧摘要仿真可显式选择 "legacy"。
+// BBT 决策 D ROS 2 节点：加载 maps.yaml 与 decision_params.yaml，
+// 以 20 Hz 驱动 DecisionEngine，并通过 RefereeClient / AimClient / Nav2-style Action 与 A、B、C 交接。
 #include <ament_index_cpp/get_package_share_directory.hpp>
-#include <behaviortree_cpp/bt_factory.h>
+#include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/rclcpp.hpp>
-#include <std_msgs/msg/string.hpp>
+#include <rclcpp_action/rclcpp_action.hpp>
+#include <rm2027_interfaces/action/navigation_target.hpp>
+#include <rm2027_interfaces/msg/aim_cue.hpp>
+#include <std_msgs/msg/u_int8.hpp>
 
 #include <chrono>
 #include <cmath>
-#include <cstdio>
+#include <cstdint>
 #include <memory>
+#include <optional>
+#include <stdexcept>
 #include <string>
+#include <vector>
 
-#include "bbt_decide/bt.hpp"
-#include "bbt_decide/ros_ports.hpp"
-#include "bbt_decide/types.hpp"
+#include "bbt_decide/aim_client.hpp"
+#include "bbt_decide/decision_engine.hpp"
+#include "bbt_decide/map_config.hpp"
+#include "bbt_decide/referee_client.hpp"
 
+namespace bbt_decide
+{
 namespace
 {
 
-using namespace bbt_decide;
+bool require_bool_param(rclcpp::Node& node, const std::string& name)
+{
+  try
+  {
+    return node.declare_parameter<bool>(name);
+  }
+  catch (const std::exception&)
+  {
+    throw std::invalid_argument(name + " 必填：true 或 false");
+  }
+}
 
-class BbtNode : public rclcpp::Node
+class DecisionNode final : public rclcpp::Node
 {
 public:
-  BbtNode() : Node("bbt_decide")
+  using NavAction = rm2027_interfaces::action::NavigationTarget;
+  using NavGoalHandle = rclcpp_action::ClientGoalHandle<NavAction>;
+  using Clock = std::chrono::steady_clock;
+
+  DecisionNode() : Node("bbt_decide")
   {
-    // 决策频率
     const double hz = declare_parameter<double>("tick_hz", 20.0);
     if (!std::isfinite(hz) || hz < 1.0 || hz > 200.0)
     {
-      throw std::invalid_argument("tick_hz must be finite and in [1,200]");
+      throw std::invalid_argument("tick_hz 必须在 [1, 200] 范围内");
     }
 
-    // 行为树文件：没显式给就用包安装目录里的默认树
+    const std::string map_type = declare_parameter<std::string>("map_type", "");
+    if (map_type.empty())
+    {
+      throw std::invalid_argument("map_type 必填：UC | UL | unofficial_mystery");
+    }
+    const bool enable_tunnel = require_bool_param(*this, "enable_tunnel");
+
+    const std::string share = ament_index_cpp::get_package_share_directory("bbt_decide");
+    std::string maps_file = declare_parameter<std::string>("maps_file", "");
+    if (maps_file.empty()) maps_file = share + "/config/maps.yaml";
+    std::string params_file = declare_parameter<std::string>("params_file", "");
+    if (params_file.empty()) params_file = share + "/config/decision_params.yaml";
     std::string tree_file = declare_parameter<std::string>("tree_file", "");
-    if (tree_file.empty())
-    {
-      tree_file = ament_index_cpp::get_package_share_directory("bbt_decide") +
-                  "/trees/main.xml";
-    }
+    if (tree_file.empty()) tree_file = share + "/trees/decision.xml";
 
-    // 配置：必填，演示配置会绕开真实点表，正是要禁止的东西
-    const std::string config_file = declare_parameter<std::string>("config_file", "");
-    if (config_file.empty())
-    {
-      throw std::invalid_argument(
-          "config_file 必填：给出 decision.yaml 路径（区域表/点表/洞表都由人手填在里面）");
-    }
-    Config loaded;
+    Profile profile;
     std::string err;
-    std::vector<std::string> warns;
-    if (!load_config(config_file, loaded, err, warns))
+    if (!load_maps(maps_file, map_type, enable_tunnel, profile, err))
     {
-      throw std::runtime_error("配置加载失败: " + err);
+      throw std::runtime_error("地图加载失败: " + err);
     }
-    for (const auto& w : warns) RCLCPP_WARN(get_logger(), "配置告警: %s", w.c_str());
-    ctx_ = std::make_shared<Context>();
-    ctx_->cfg = loaded;
-    RCLCPP_INFO(get_logger(), "配置已加载: %s（点 %zu 个，洞 %zu 条）", config_file.c_str(),
-                ctx_->cfg.points.size(), ctx_->cfg.tunnels.size());
-
-    // 数据源开关：只决定用哪张话题表，数据一律经真实 ROS 话题进出
-    const std::string data_source = declare_parameter<std::string>("data_source", "real");
-    if (data_source != "sim" && data_source != "real")
+    DecisionParams params;
+    if (!load_decision_params(params_file, params, err))
     {
-      throw std::invalid_argument("data_source 只能是 sim 或 real，收到: " + data_source);
-    }
-    data_source_ = data_source;
-    const TopicMap& tm = (data_source == "sim") ? ctx_->cfg.topics_sim : ctx_->cfg.topics_real;
-    {
-      std::string bad;
-      if (!tm.all_named(bad))
-      {
-        throw std::runtime_error("话题表 topics." + data_source + " 的字段 " + bad + " 为空");
-      }
+      throw std::runtime_error("决策参数加载失败: " + err);
     }
 
-    RosPortsConfig rc;
-    rc.nav_goal_topic = tm.nav_goal;
-    rc.nav_status_topic = tm.nav_status;
-    rc.nav_cancel_topic = tm.nav_cancel;
-    rc.odom_topic = tm.odom;
-    rc.cmd_vel_topic = tm.cmd_vel;
-    rc.chassis_mode_topic = tm.chassis_mode;
-    rc.spin_topic = tm.spin;
-    rc.fold_cmd_topic = tm.fold_cmd;
-    rc.fold_state_topic = tm.fold_state;
-    rc.referee_topic = tm.referee;
-    rc.op_cmd_topic = tm.op_cmd;
-    rc.op_cmd_xy_topic = tm.op_cmd_xy;
-    rc.buy_ammo_topic = tm.buy_ammo;
-    rc.buy_hp_topic = tm.buy_hp;
-    rc.buy_revive_topic = tm.buy_revive;
-    rc.attack_cmd_topic = tm.attack_cmd;
-    rc.data_source_topic = tm.data_source;
-    rc.mode_independent = ctx_->cfg.mode_independent;
-    const std::string referee_protocol = declare_parameter<std::string>("referee_protocol", "2027");
-    if (referee_protocol != "2027" && referee_protocol != "legacy")
-      throw std::invalid_argument("referee_protocol 只能是 2027 或 legacy");
-    if (data_source == "real" && referee_protocol != "2027")
-      throw std::invalid_argument("实车必须使用 2027 裁判协议");
-    rc.referee_2027 = referee_protocol == "2027";
-    rc.fold_stale_ms = ctx_->cfg.fold_stale_ms;
-    ports_ = std::make_shared<RosPorts>(this, rc);
-    ctx_->ports = ports_;
+    engine_ = std::make_unique<DecisionEngine>(std::move(profile), enable_tunnel, params, tree_file);
+    start_tp_ = Clock::now();
 
-    if (data_source == "sim")
-    {
-      RCLCPP_WARN(get_logger(),
-                  "==== 数据源 = sim（仿真/模拟）==== 本进程按仿真数据决策，不得用于实车。"
-                  "上实车前把 data_source 改回 real。");
-    }
-    else
-    {
-      // 实车模式硬保护：听到任何 "sim" 声明立即作废裁判快照 → 决策树待机分支停车
-      ports_->enable_data_source_guard();
-      RCLCPP_INFO(get_logger(),
-                  "==== 数据源 = real（实车）==== 仿真数据守卫已开启（%s 声明 \"sim\" 即停车）",
-                  tm.data_source.c_str());
-    }
+    // ---- 长期执行器客户端 ----
+    ref_client_ = std::make_unique<RefereeClient>(*this);
+    aim_client_ = std::make_unique<AimClient>(*this);
+    cue_pub_ = create_publisher<rm2027_interfaces::msg::AimCue>(
+        "/aim_executor/cue",
+        rclcpp::QoS(rclcpp::KeepLast(1)).reliable().durability_volatile());
+    nav_client_ = rclcpp_action::create_client<NavAction>(this, "/navigation_executor/navigate");
 
-    // 底盘模式不再开机就发（比赛外一条消息不发）：比赛开始的上升沿切一次
-    //（见 bt.cpp IsMatchRunning / planner.cpp run_executor 的沿检测）。
+    // ---- 订阅 B 的位姿与执行阶段 ----
+    pose_sub_ = create_subscription<nav_msgs::msg::Odometry>(
+        "/sentry_pose", 10, [this](const nav_msgs::msg::Odometry::SharedPtr msg) {
+          const double x = msg->pose.pose.position.x;
+          const double y = msg->pose.pose.position.y;
+          if (std::isfinite(x) && std::isfinite(y))
+          {
+            has_pose_ = true;
+            pose_xy_ = Vec2{x, y};
+          }
+        });
+    phase_sub_ = create_subscription<std_msgs::msg::UInt8>(
+        "/navigation_executor/phase", 10, [this](const std_msgs::msg::UInt8::SharedPtr msg) {
+          nav_phase_ = msg->data;
+        });
 
-    // 区域记账从开局区域起步（开赛沿会再重置；过洞完成写出口对正点的区域）。
-    // enable_tunnel = false 时 regions 可以为空（region 与过洞耦合，整套不需要）。
-    ctx_->plan.current_region = ctx_->cfg.start_region;
-    if (!ctx_->cfg.regions.empty())
-    {
-      RCLCPP_INFO(get_logger(), "区域表 %zu 个，开局区域 = %s（下标 %d）",
-                  ctx_->cfg.regions.size(),
-                  ctx_->cfg.regions[ctx_->cfg.start_region].c_str(),
-                  ctx_->cfg.start_region);
-    }
-    else
-    {
-      RCLCPP_INFO(get_logger(), "enable_tunnel = false：不过洞，region 整套未配置");
-    }
+    const auto period = std::chrono::duration<double>(1.0 / hz);
+    timer_ = create_wall_timer(std::chrono::duration_cast<std::chrono::nanoseconds>(period),
+                               [this] { on_tick(); });
 
-    // 建树：注册节点 + 从 xml 载入（节点逻辑 = planner.cpp 纯函数，树只做编排）
-    register_nodes(factory_, ctx_);
-    factory_.registerBehaviorTreeFromFile(tree_file);
-    tree_ = factory_.createTree("Main");
-
-    // 1 Hz 接口数据流看板：每条链路的帧数/频率/年龄/丢弃数，
-    // 用来确认"仿真/实车的数据确实从真实接口进来了"
-    iface_pub_ = create_publisher<std_msgs::msg::String>(tm.iface_status, 10);
-    iface_timer_ = create_wall_timer(std::chrono::milliseconds(1000),
-                                     [this]() { publish_iface_status(); });
-
-    // 决策主循环
-    timer_ = create_wall_timer(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::duration<double>(1.0 / hz)),
-        [this]() { tick(); });
-
-    RCLCPP_INFO(get_logger(), "bbt_decide started: tree=%s hz=%.1f data_source=%s",
-                tree_file.c_str(), hz, data_source.c_str());
+    RCLCPP_INFO(get_logger(), "D 决策节点就绪: map=%s enable_tunnel=%s",
+                map_type.c_str(), enable_tunnel ? "true" : "false");
   }
 
 private:
-  // 推一拍树 + 目标点变化时打一条日志。
-  void tick()
+  void on_tick()
   {
-    if (data_source_ == "real" && ctx_->cfg.require_map_alignment && !ctx_->cfg.field_to_map.enabled)
+    const auto now = Clock::now();
+    const double now_sec = std::chrono::duration<double>(now - start_tp_).count();
+
+    const auto ref_state = ref_client_->state();
+
+    DecisionInput in;
+    in.now_sec = now_sec;
+    in.has_referee_data = ref_state.has_value();
+    if (ref_state.has_value())
     {
-      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
-                          "等待 field_to_map 标定；确认恒等变换也须显式 enabled=true");
-      return;
+      in.referee_alive = ref_state->referee_alive;
+      in.game_progress = ref_state->game_progress;
+      in.hp = ref_state->remain_hp;
+      in.max_hp = ref_state->max_hp;
+      in.ammo_known = (ref_state->bullet_17_remain != 65535);
+      in.ammo = ref_state->bullet_17_remain;
+      in.gold = ref_state->remaining_gold_coin;
+      in.can_remote_ammo = ref_state->can_remote_ammo;
+      in.team_allowance_known = (ref_state->team_allowance_left != 65535);
+      in.team_allowance_left = ref_state->team_allowance_left;
+      in.out_of_combat = ref_state->out_of_combat;
+      in.injury_total_damage = static_cast<int64_t>(ref_state->injury_total_damage);
+
+      in.own_outpost_known =
+          (ref_state->outpost_own_control <= 2 && ref_state->outpost_own_hp != 65535);
+      in.own_outpost_hp = ref_state->outpost_own_hp;
+      in.own_outpost_ctrl = ref_state->outpost_own_control;
+
+      in.enemy_outpost_known =
+          (ref_state->outpost_enemy_control <= 2 && ref_state->outpost_enemy_hp != 65535);
+      in.enemy_outpost_ctrl = ref_state->outpost_enemy_control;
     }
-    try
+    in.has_pose = has_pose_;
+    in.pose_xy = pose_xy_;
+    in.nav_phase = nav_phase_;
+    in.nav_succeeded_target_id = nav_succeeded_target_id_;
+    nav_succeeded_target_id_.reset();
+    in.referee_request_in_flight = ref_client_->busy();
+
+    const DecisionOutput out = engine_->tick(in);
+
+    // 1. 下发导航意图给 B
+    sync_navigation_goal(out);
+
+    // 2. 下发裁判采购意图给 A
+    if (out.referee_intent.operation != RefereeOperation::None)
     {
-      tree_.tickOnce();
-    }
-    catch (const std::exception& e)
-    {
-      timer_->cancel();  // 树挂了就停 tick，别每 50 ms 刷同一条错误
-      tree_.haltTree();
-      ports_->nav_cancel();
-      ports_->base_stop();
-      ports_->base_spin(0.0);
-      ports_->attack_cmd(0, 0, 0, 0);
-      RCLCPP_ERROR(get_logger(), "tree stopped: %s", e.what());
-      return;
-    }
-    const int acting =
-        ctx_->ex.tunnel.active() ? ctx_->ex.tunnel.after_point : ctx_->decision.target_point;
-    if (acting != last_acting_)
-    {
-      const double now = ports_->now_s();
-      const PointDef* p = acting >= 0 ? find_point(ctx_->cfg, acting) : nullptr;
-      if (ctx_->ex.tunnel.active() && ctx_->ex.tunnel.tunnel >= 0 &&
-          static_cast<size_t>(ctx_->ex.tunnel.tunnel) < ctx_->cfg.tunnels.size())
+      RefereeClient::Intent intent;
+      if (out.referee_intent.operation == RefereeOperation::RemoteAmmo)
       {
-        RCLCPP_INFO(get_logger(), "[%.1fs] 过洞中：%s → 对正点(%.2f, %.2f) → 之后去点 %d",
-                    now, ctx_->cfg.tunnels[ctx_->ex.tunnel.tunnel].name.c_str(),
-                    ctx_->ex.tunnel.entry.x, ctx_->ex.tunnel.entry.y,
-                    ctx_->ex.tunnel.after_point);
-      }
-      else if (p != nullptr)
-      {
-        RCLCPP_INFO(get_logger(), "[%.1fs] 目标点 → %d (%.2f, %.2f)", now, acting, p->pos.x,
-                    p->pos.y);
+        intent.operation = RefereeClient::Intent::REMOTE_AMMO;
+        intent.ammo_amount = 0;
       }
       else
       {
-        RCLCPP_INFO(get_logger(), "[%.1fs] 待机（比赛外静默，不发消息）", now);
+        intent.operation = RefereeClient::Intent::LOCAL_AMMO;
+        intent.ammo_amount = out.referee_intent.ammo_amount;
       }
-      last_acting_ = acting;
+      ref_client_->enqueue(intent);
     }
+    ref_client_->submit_pending();
+
+    // 3. 四字段去重下发自瞄意图给 C
+    aim_client_->submit(out.aim_intent.target_type, out.aim_intent.target_id,
+                        out.aim_intent.fire, out.aim_intent.free_fire);
+
+    // 4. 高频水平预瞄流：每个 tick 都发一帧（无效时 valid=false），作为自瞄的决策存活心跳
+    rm2027_interfaces::msg::AimCue cue;
+    cue.request_id = aim_client_->current_request_id();
+    cue.valid = out.cue_intent.valid;
+    cue.target_yaw = out.cue_intent.valid ? out.cue_intent.target_yaw : 0.0;
+    cue_pub_->publish(cue);
   }
 
-  // 接口数据流统计 → 一行 JSON。
-  void publish_iface_status()
+  void sync_navigation_goal(const DecisionOutput& out)
   {
-    const auto links = ports_->iface_report();
-    const bool sim_seen = ports_->sim_source_seen();
-    const bool guard_triggered = (data_source_ == "real") && sim_seen;
-    std::string js = "{\"data_source\":\"" + data_source_ +
-                     "\",\"sim_source_seen\":" + (sim_seen ? "true" : "false") +
-                     ",\"guard_triggered\":" + (guard_triggered ? "true" : "false") +
-                     ",\"links\":[";
-    for (size_t i = 0; i < links.size(); ++i)
+    if (!out.has_nav_goal)
     {
-      const auto& l = links[i];
-      if (i) js += ",";
-      char buf[512];
-      std::snprintf(buf, sizeof(buf),
-                    "{\"name\":\"%s\",\"topic\":\"%s\",\"type\":\"%s\",\"dir\":\"%s\","
-                    "\"count\":%llu,\"rate_hz\":%.2f,\"age_s\":%.3f,\"dropped\":%llu}",
-                    l.name.c_str(), l.topic.c_str(), l.msg_type.c_str(),
-                    l.outbound ? "out" : "in", static_cast<unsigned long long>(l.count),
-                    l.rate_hz, l.last_age_s, static_cast<unsigned long long>(l.dropped));
-      js += buf;
+      ++nav_goal_gen_;
+      if (active_nav_goal_handle_ && !nav_cancel_sent_)
+      {
+        nav_cancel_sent_ = true;
+        nav_client_->async_cancel_goal(active_nav_goal_handle_);
+      }
+      active_nav_goal_handle_.reset();
+      nav_goal_in_flight_ = false;
+      nav_cancel_sent_ = false;
+      desired_nav_target_id_.reset();
+      desired_route_point_ids_.clear();
+      return;
     }
-    js += "]}";
-    std_msgs::msg::String msg;
-    msg.data = js;
-    iface_pub_->publish(msg);
+
+    // 之前目标已 SUCCEEDED 后又进入操作手接管（phase==3）或过洞（phase==2）：清去重，让 B 重新暂存，释放/出洞后自动归位
+    if ((nav_phase_ == 3 || nav_phase_ == 2) && !nav_goal_in_flight_ &&
+        desired_nav_target_id_.has_value())
+    {
+      desired_nav_target_id_.reset();
+      desired_route_point_ids_.clear();
+    }
+
+    if (desired_nav_target_id_.has_value() && *desired_nav_target_id_ == out.target_point_id &&
+        desired_route_point_ids_ == out.route_point_ids)
+    {
+      return;
+    }
+
+    if (!nav_client_->action_server_is_ready())
+    {
+      return;
+    }
+
+    if (active_nav_goal_handle_ && !nav_cancel_sent_)
+    {
+      nav_cancel_sent_ = true;
+      nav_client_->async_cancel_goal(active_nav_goal_handle_);
+    }
+    active_nav_goal_handle_.reset();
+
+    desired_nav_target_id_ = out.target_point_id;
+    desired_route_point_ids_ = out.route_point_ids;
+    nav_cancel_sent_ = false;
+    nav_goal_in_flight_ = true;
+
+    NavAction::Goal goal;
+    goal.target_point_id = out.target_point_id;
+    goal.route_point_ids = out.route_point_ids;
+
+    const uint64_t gen = ++nav_goal_gen_;
+    rclcpp_action::Client<NavAction>::SendGoalOptions opts;
+    opts.goal_response_callback = [this, gen](const NavGoalHandle::SharedPtr& handle) {
+      if (gen != nav_goal_gen_)
+      {
+        if (handle) nav_client_->async_cancel_goal(handle);
+        return;
+      }
+      if (!handle)
+      {
+        nav_goal_in_flight_ = false;
+        RCLCPP_ERROR(get_logger(), "B 拒绝非法导航目标 ID");
+        return;
+      }
+      active_nav_goal_handle_ = handle;
+    };
+    opts.result_callback = [this, gen, target_id = out.target_point_id](
+                               const NavGoalHandle::WrappedResult& result) {
+      if (gen != nav_goal_gen_) return;
+      active_nav_goal_handle_.reset();
+      nav_goal_in_flight_ = false;
+      if (result.code == rclcpp_action::ResultCode::SUCCEEDED)
+      {
+        nav_succeeded_target_id_ = target_id;
+      }
+      else
+      {
+        // 意外被取消/中止时清除去重，允许后续按需重发
+        desired_nav_target_id_.reset();
+        desired_route_point_ids_.clear();
+      }
+    };
+    nav_client_->async_send_goal(goal, opts);
   }
 
-  std::shared_ptr<Context> ctx_;      // 全树共享黑板
-  std::shared_ptr<RosPorts> ports_;   // 端口适配层（唯一数据进出口）
-  BT::BehaviorTreeFactory factory_;   // BT 工厂：注册节点 + 从 xml 建树
-  BT::Tree tree_;                     // 主行为树，每 tick 调一次 tickOnce()
-  int last_acting_ = -3;              // 上一 tick 生效目标（-3 保证启动时打一条日志）
-  std::string data_source_;
-  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr iface_pub_;
-  rclcpp::TimerBase::SharedPtr iface_timer_;
+  std::unique_ptr<DecisionEngine> engine_;
+  Clock::time_point start_tp_;
+
+  std::unique_ptr<RefereeClient> ref_client_;
+  std::unique_ptr<AimClient> aim_client_;
+  rclcpp::Publisher<rm2027_interfaces::msg::AimCue>::SharedPtr cue_pub_;
+
+  bool has_pose_ = false;
+  Vec2 pose_xy_;
+  uint8_t nav_phase_ = 0;
+
+  std::optional<int32_t> desired_nav_target_id_;
+  std::vector<int32_t> desired_route_point_ids_;
+  std::optional<int32_t> nav_succeeded_target_id_;
+  NavGoalHandle::SharedPtr active_nav_goal_handle_;
+  bool nav_goal_in_flight_ = false;
+  bool nav_cancel_sent_ = false;
+  uint64_t nav_goal_gen_ = 0;
+
+  rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr pose_sub_;
+  rclcpp::Subscription<std_msgs::msg::UInt8>::SharedPtr phase_sub_;
+  rclcpp_action::Client<NavAction>::SharedPtr nav_client_;
   rclcpp::TimerBase::SharedPtr timer_;
 };
 
 }  // namespace
+}  // namespace bbt_decide
 
 int main(int argc, char** argv)
 {
   rclcpp::init(argc, argv);
-  int ret = 0;
   try
   {
-    rclcpp::spin(std::make_shared<BbtNode>());
+    auto node = std::make_shared<bbt_decide::DecisionNode>();
+    rclcpp::spin(node);
   }
   catch (const std::exception& e)
   {
-    RCLCPP_ERROR(rclcpp::get_logger("bbt_decide"), "%s", e.what());
-    ret = 1;
+    RCLCPP_FATAL(rclcpp::get_logger("bbt_decide"), "启动/运行失败: %s", e.what());
+    rclcpp::shutdown();
+    return 1;
   }
   rclcpp::shutdown();
-  return ret;
+  return 0;
 }

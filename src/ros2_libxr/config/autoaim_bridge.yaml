@@ -1,0 +1,10 @@
+autoaim_bridge:
+  ros__parameters:
+    bind_host: "127.0.0.1"
+    bind_port: 15101
+    peer_host: "127.0.0.1"
+    peer_port: 15102
+    command_topic: "/aim_executor/command"
+    cue_topic: "/aim_executor/cue"
+    receipt_topic: "/aim_executor/receipt"
+    targets_topic: "/sentry/aim_targets"
