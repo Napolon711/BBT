@@ -99,6 +99,13 @@ struct DecisionInput
   bool referee_request_in_flight = false;
 };
 
+// 发往自瞄的水平粗指向预瞄意图（AimCue）：仅锁定前哨且允许开火时有效
+struct AimCueIntent
+{
+  bool valid = false;
+  double target_yaw = 0.0;  // 绝对目标偏航角，rad，[-pi, pi]，零点己方朝向对方 +X，左正右负
+};
+
 struct DecisionOutput
 {
   bool has_nav_goal = false;
@@ -107,6 +114,7 @@ struct DecisionOutput
 
   RefereeBuyIntent referee_intent;
   AimIntent aim_intent;
+  AimCueIntent cue_intent;
 };
 
 // 决策跨帧运行事实（全部由 DecisionEngine 持有，不存放在 BT 节点对象里）。

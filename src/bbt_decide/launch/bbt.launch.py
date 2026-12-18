@@ -66,6 +66,15 @@ def generate_launch_description():
         name="aim_executor",
         output="screen",
     )
+    autoaim_bridge_config = os.path.join(
+        get_package_share_directory("ros2_libxr"), "config", "autoaim_bridge.yaml")
+    autoaim_bridge = Node(
+        package="ros2_libxr",
+        executable="autoaim_bridge_node",
+        name="autoaim_bridge",
+        output="screen",
+        parameters=[autoaim_bridge_config],
+    )
     navigation = Node(
         package="bbt_decide",
         executable="navigation_executor_node",
@@ -98,9 +107,11 @@ def generate_launch_description():
                                   description="Nav2 NavigateThroughPoses action name"),
             OpaqueFunction(function=launch_referee),
             aim,
+            autoaim_bridge,
             navigation,
             decision,
             shutdown_on_exit(aim),
+            shutdown_on_exit(autoaim_bridge),
             shutdown_on_exit(navigation),
             shutdown_on_exit(decision),
         ]

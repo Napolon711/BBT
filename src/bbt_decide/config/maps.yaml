@@ -18,6 +18,8 @@ maps:
       monitor_ammo: true          # 回家锁存看弹量
       remote_ammo: true           # 远程换弹
     enable_outpost: true          # 有前哨；前哨任务和前哨增益点补给都由它开关
+    # 前哨站本体坐标：[己方阵地前哨, 对方阵地前哨]，与点表同一坐标系（官方/决策系）；用于打前哨时的 cue.target_yaw
+    outposts: [[10.98, 3.6], [17.02, 11.4]]
     enable_base_gain: true        # 有基地增益点
     enable_fortress_gain: true    # 有堡垒增益点
     # 区域：全覆盖分层判区，真源为 27BT_UC 的 rmuc2027-region-partition（2026-11-30 修订版，

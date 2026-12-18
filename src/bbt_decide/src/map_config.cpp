@@ -261,6 +261,14 @@ Profile parse_profile(const YAML::Node& node, const std::string& name, const std
   profile.monitor_ammo = as_bool(field(resources, "monitor_ammo", where + " 的 resources", rule2), where + " 的 monitor_ammo");
   profile.remote_ammo = as_bool(field(resources, "remote_ammo", where + " 的 resources", rule2), where + " 的 remote_ammo");
   profile.enable_outpost = as_bool(field(node, "enable_outpost", where, rule2), where + " 的 enable_outpost");
+  if (const YAML::Node outposts = node["outposts"])
+  {
+    if (!outposts.IsSequence() || outposts.size() != 2)
+      fail(where + " 的 outposts", "必须是两个点：[己方阵地前哨, 对方阵地前哨]");
+    profile.outposts[0] = as_vec2(outposts[0], where + " 的 outposts[0]");
+    profile.outposts[1] = as_vec2(outposts[1], where + " 的 outposts[1]");
+    profile.has_outposts = true;
+  }
   profile.enable_base_gain = as_bool(field(node, "enable_base_gain", where, rule2), where + " 的 enable_base_gain");
   profile.enable_fortress_gain = as_bool(field(node, "enable_fortress_gain", where, rule2), where + " 的 enable_fortress_gain");
 
@@ -677,6 +685,9 @@ bool validate_profile(const Profile& profile, bool enable_tunnel, std::string& e
     {
       if (count(Property::Retake) == 0) return reject(6, "前哨开关开着，表里没有 retake 点");
       if (count(Property::Outpost) == 0) return reject(6, "前哨开关开着，表里没有 outpost 点");
+      if (!profile.has_outposts) return reject(6, "前哨开关开着，但没有配置 outposts 前哨坐标");
+      for (const Vec2& p : profile.outposts)
+        if (!std::isfinite(p.x) || !std::isfinite(p.y)) return reject(6, "outposts 前哨坐标不是有限数");
     }
     else if (outpost_points > 0) return reject(6, "前哨开关关着，表里却有 retake、outpost 或前哨增益点");
     const size_t base_points = count(Property::OwnBaseGain) + count(Property::EnemyBaseGain);

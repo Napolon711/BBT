@@ -710,7 +710,27 @@ DecisionOutput DecisionEngine::tick(const DecisionInput& input)
 {
   impl_->input = input;
   impl_->tree.tickOnce();
-  return impl_->output;
+  DecisionOutput& out = impl_->output;
+  out.cue_intent = AimCueIntent{};
+  const AimIntent& aim = out.aim_intent;
+  if (aim.target_type == kAimTargetOutpost && !aim.free_fire && aim.fire &&
+      aim.target_id >= 0 && aim.target_id <= 1 && input.has_pose &&
+      std::isfinite(input.pose_xy.x) && std::isfinite(input.pose_xy.y) &&
+      impl_->profile.has_outposts)
+  {
+    const Vec2 post = impl_->profile.outposts[static_cast<size_t>(aim.target_id)];
+    const double dx = post.x - input.pose_xy.x;
+    const double dy = post.y - input.pose_xy.y;
+    if (std::isfinite(dx) && std::isfinite(dy) && std::hypot(dx, dy) >= 1e-4)
+    {
+      double yaw = std::atan2(dy, dx);
+      yaw = std::remainder(yaw, 2.0 * 3.14159265358979323846);
+      if (yaw <= -3.14159265358979323846) yaw += 2.0 * 3.14159265358979323846;
+      out.cue_intent.valid = true;
+      out.cue_intent.target_yaw = yaw;
+    }
+  }
+  return out;
 }
 
 const DecisionState& DecisionEngine::state() const { return impl_->state; }

@@ -17,7 +17,9 @@ inline constexpr const char * kTopicAimTargets = "aim_targets";
 struct AimCommandWire
 {
   std::uint64_t request_id{0};
-  std::int32_t target_type{0};
+  std::int32_t target_type{0};  // 0 无 / 1 地面车 / 2 前哨
+  // 已映射为自瞄内部 ArmorNumber：地面车 role - 1（ONE=0, THREE=2, FOUR=3, GUARD=6），
+  // 前哨固定 5（OUTPOST），无目标 0；无法识别为 -1。
   std::int32_t target_id{0};
   std::uint8_t fire{0};
   std::uint8_t free_fire{0};

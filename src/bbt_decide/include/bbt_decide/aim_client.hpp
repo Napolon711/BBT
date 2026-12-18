@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
 #include <mutex>
 #include <optional>
 
@@ -18,6 +19,8 @@ class AimClient
   explicit AimClient(rclcpp::Node& node);
   // 内容变化才生成编号；未发现 C 或未收到回执前按 100 ms 节流补发，收到回执后停止重发。
   void submit(int target_type, int target_id, bool fire, bool free_fire);
+  std::optional<Command> current_command() const;
+  uint64_t current_request_id() const;
 
  private:
   mutable std::mutex mutex_;

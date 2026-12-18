@@ -48,4 +48,16 @@ void AimClient::submit(int target_type, int target_id, bool fire, bool free_fire
   submitted_ = true;
   last_sent_ = now;
 }
+
+std::optional<AimClient::Command> AimClient::current_command() const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  return command_;
+}
+
+uint64_t AimClient::current_request_id() const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  return command_ ? command_->request_id : 0ULL;
+}
 }  // namespace bbt_decide

@@ -5,6 +5,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <rm2027_interfaces/action/navigation_target.hpp>
+#include <rm2027_interfaces/msg/aim_cue.hpp>
 #include <std_msgs/msg/u_int8.hpp>
 
 #include <chrono>
@@ -86,6 +87,9 @@ public:
     // ---- 长期执行器客户端 ----
     ref_client_ = std::make_unique<RefereeClient>(*this);
     aim_client_ = std::make_unique<AimClient>(*this);
+    cue_pub_ = create_publisher<rm2027_interfaces::msg::AimCue>(
+        "/aim_executor/cue",
+        rclcpp::QoS(rclcpp::KeepLast(1)).reliable().durability_volatile());
     nav_client_ = rclcpp_action::create_client<NavAction>(this, "/navigation_executor/navigate");
 
     // ---- 订阅 B 的位姿与执行阶段 ----
@@ -180,6 +184,13 @@ private:
     // 3. 四字段去重下发自瞄意图给 C
     aim_client_->submit(out.aim_intent.target_type, out.aim_intent.target_id,
                         out.aim_intent.fire, out.aim_intent.free_fire);
+
+    // 4. 高频水平预瞄流：每个 tick 都发一帧（无效时 valid=false），作为自瞄的决策存活心跳
+    rm2027_interfaces::msg::AimCue cue;
+    cue.request_id = aim_client_->current_request_id();
+    cue.valid = out.cue_intent.valid;
+    cue.target_yaw = out.cue_intent.valid ? out.cue_intent.target_yaw : 0.0;
+    cue_pub_->publish(cue);
   }
 
   void sync_navigation_goal(const DecisionOutput& out)
@@ -275,6 +286,7 @@ private:
 
   std::unique_ptr<RefereeClient> ref_client_;
   std::unique_ptr<AimClient> aim_client_;
+  rclcpp::Publisher<rm2027_interfaces::msg::AimCue>::SharedPtr cue_pub_;
 
   bool has_pose_ = false;
   Vec2 pose_xy_;

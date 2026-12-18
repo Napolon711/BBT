@@ -129,6 +129,9 @@ struct Profile
   bool monitor_ammo = false;                       // 回家锁存看不看弹量
   bool remote_ammo = false;                        // 远程换弹
   bool enable_outpost = false;                     // 前哨任务和前哨增益点补给
+  // 前哨站本体坐标：[己方阵地前哨, 对方阵地前哨]，与点表同一坐标系（官方/决策系）
+  std::array<Vec2, 2> outposts{};
+  bool has_outposts = false;
   bool enable_base_gain = false;
   bool enable_fortress_gain = false;
   std::vector<Region> regions;

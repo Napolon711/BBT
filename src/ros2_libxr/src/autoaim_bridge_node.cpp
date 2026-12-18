@@ -38,6 +38,23 @@
 namespace
 {
 
+
+// 把决策语义的目标编号映射为自瞄内部的 ArmorNumber：地面车取角色号减一，前哨固定 5。
+// Maps the decision-side target id to the auto-aim ArmorNumber: role - 1 for ground robots,
+// 5 for the outpost. Returns -1 for unknown ids.
+std::int32_t MapTargetId(std::int32_t target_type, std::int32_t target_id)
+{
+  if (target_type == 0) return 0;
+  if (target_type == 2) return 5;
+  if (target_type == 1)
+  {
+    const std::int32_t role = target_id % 100;
+    if (role >= 1 && role <= 8) return role - 1;
+    return -1;
+  }
+  return -1;
+}
+
 std::uint64_t now_us()
 {
   return static_cast<std::uint64_t>(
@@ -128,7 +145,14 @@ public:
           ros2_libxr::AimCommandWire wire{};
           wire.request_id = msg->request_id;
           wire.target_type = msg->target_type;
-          wire.target_id = msg->target_id;
+          wire.target_id = MapTargetId(msg->target_type, msg->target_id);
+          if (wire.target_id < 0 && (msg->target_type == 1 || msg->target_type == 2))
+          {
+            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                                 "Unknown aim target_type=%d target_id=%d",
+                                 static_cast<int>(msg->target_type),
+                                 static_cast<int>(msg->target_id));
+          }
           wire.fire = msg->fire ? 1U : 0U;
           wire.free_fire = msg->free_fire ? 1U : 0U;
           send_udp_topic(crc_aim_command_, &wire, sizeof(wire));
